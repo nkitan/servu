@@ -1,0 +1,19 @@
+[package]
+name = "servu-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+servu-core.workspace = true
+servu-config.workspace = true
+ahash.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

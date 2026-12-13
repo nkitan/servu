@@ -1,0 +1,44 @@
+upstream app_backend {
+    zone app_backend 1m;
+    least_conn;
+    keepalive 64;
+    health_check interval=5s fails=3 passes=2 uri=/healthz;
+    server 127.0.0.1:9001 weight=3;
+    server 127.0.0.1:9002;
+    server 127.0.0.1:9003 backup;
+}
+
+limit_req_zone $binary_remote_addr zone=api_rate:10m rate=100r/s;
+proxy_cache_path /var/cache/servu/app levels=1:2 keys_zone=app_cache:10m max_size=1g inactive=60m;
+
+server {
+    listen 80 default_server reuseport;
+    server_name _;
+    status_zone default;
+
+    location / {
+        root /usr/share/servu/html;
+        index index.html;
+    }
+
+    location /api/ {
+        limit_req zone=api_rate burst=50 nodelay;
+        proxy_cache app_cache;
+        proxy_cache_valid 200 302 5m;
+        proxy_cache_lock on;
+        proxy_set_header Host $host;
+        proxy_pass http://app_backend;
+    }
+
+    location /status/ {
+        allow 127.0.0.1;
+        deny all;
+        status;
+    }
+
+    location = /metrics {
+        allow 127.0.0.1;
+        deny all;
+        prometheus;
+    }
+}

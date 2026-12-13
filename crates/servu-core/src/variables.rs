@@ -1,0 +1,261 @@
+//! Fast NGINX variable interpolation (`$host`, `$remote_addr`, `$http_*`, `$arg_*`,
+//! `$cookie_*`, `$upstream_*`, `$request_id`, W3C `traceparent`) and dynamic key-value tables.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use ahash::RandomState;
+use chrono::Utc;
+use dashmap::DashMap;
+use http::{HeaderMap, Method, Uri, Version};
+use rand::RngCore;
+
+/// Per-request context used for NGINX `$variable` evaluation, access logs, and header templates.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub traceparent: String,
+    pub remote_addr: SocketAddr,
+    pub local_addr: SocketAddr,
+    pub scheme: &'static str,
+    pub server_name: String,
+    pub method: Method,
+    pub uri: Uri,
+    pub version: Version,
+    pub headers: HeaderMap,
+    pub ssl_protocol: Option<&'static str>,
+    pub ssl_cipher: Option<String>,
+    pub status: u16,
+    pub body_bytes_sent: u64,
+    pub request_length: u64,
+    pub request_time_secs: f64,
+    pub upstream_addr: Option<String>,
+    pub upstream_status: Option<u16>,
+    pub upstream_response_time_secs: Option<f64>,
+    pub cache_status: Option<&'static str>,
+    pub custom_vars: HashMap<String, String>,
+}
+
+/// Shared NGINX+ `keyval_zone` dynamic key-value store.
+#[derive(Debug, Default)]
+pub struct KeyValStore {
+    pub zones: DashMap<String, DashMap<String, String, RandomState>, RandomState>,
+}
+
+impl KeyValStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn ensure_zone(&self, zone: &str) {
+        self.zones
+            .entry(zone.to_owned())
+            .or_insert_with(DashMap::default);
+    }
+
+    pub fn get(&self, zone: &str, key: &str) -> Option<String> {
+        self.zones
+            .get(zone)
+            .and_then(|z| z.get(key).map(|v| v.value().clone()))
+    }
+
+    pub fn set(&self, zone: &str, key: String, val: String) {
+        self.zones
+            .entry(zone.to_owned())
+            .or_insert_with(DashMap::default)
+            .insert(key, val);
+    }
+
+    pub fn remove(&self, zone: &str, key: &str) -> bool {
+        self.zones
+            .get(zone)
+            .and_then(|z| z.remove(key))
+            .is_some()
+    }
+}
+
+/// Generate a 32-hex-char NGINX `$request_id` and W3C `traceparent` (`00-<trace>-<span >-01`).
+pub fn generate_trace_ids(incoming_request_id: Option<&str>, incoming_traceparent: Option<&str>) -> (String, String) {
+    let mut rng = rand::thread_rng();
+    let mut trace_bytes = [0_u8; 16];
+    let mut span_bytes = [0_u8; 8];
+    rng.fill_bytes(&mut trace_bytes);
+    rng.fill_bytes(&mut span_bytes);
+
+    let trace_hex = hex_encode(&trace_bytes);
+    let span_hex = hex_encode(&span_bytes);
+
+    let req_id = match incoming_request_id {
+        Some(existing) if !existing.is_empty() => existing.to_owned(),
+        _ => trace_hex.clone(),
+    };
+
+    let traceparent = match incoming_traceparent {
+        Some(tp) if tp.split('-').count() == 4 => {
+            let parts: Vec<&str> = tp.split('-').collect();
+            format!("{}-{}-{}-{}", parts[0], parts[1], span_hex, parts[3])
+        }
+        _ => format!("00-{trace_hex}-{span_hex}-01"),
+    };
+
+    (req_id, traceparent)
+}
+
+#[inline]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+impl RequestContext {
+    /// Look up any NGINX/Angie built-in or dynamic variable by name (without leading `$`).
+    pub fn get_var(&self, name: &str) -> String {
+        if let Some(val) = self.custom_vars.get(name) {
+            return val.clone();
+        }
+        match name {
+            "request_id" => self.request_id.clone(),
+            "traceparent" => self.traceparent.clone(),
+            "remote_addr" => self.remote_addr.ip().to_string(),
+            "remote_port" => self.remote_addr.port().to_string(),
+            "server_addr" => self.local_addr.ip().to_string(),
+            "server_port" => self.local_addr.port().to_string(),
+            "server_name" => self.server_name.clone(),
+            "host" | "http_host" => self
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(|h| h.split(':').next().unwrap_or(h).to_owned())
+                .unwrap_or_else(|| self.server_name.clone()),
+            "scheme" => self.scheme.to_owned(),
+            "https" => if self.scheme == "https" { "on" } else { "" }.to_owned(),
+            "request_method" => self.method.as_str().to_owned(),
+            "uri" | "document_uri" => self.uri.path().to_owned(),
+            "request_uri" => self
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str().to_owned())
+                .unwrap_or_else(|| self.uri.path().to_owned()),
+            "args" | "query_string" => self.uri.query().unwrap_or("").to_owned(),
+            "is_args" => if self.uri.query().is_some() { "?" } else { "" }.to_owned(),
+            "server_protocol" => format!("{:?}", self.version),
+            "request" => format!(
+                "{} {} {:?}",
+                self.method,
+                self.uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or(self.uri.path()),
+                self.version
+            ),
+            "status" => self.status.to_string(),
+            "body_bytes_sent" | "bytes_sent" => self.body_bytes_sent.to_string(),
+            "request_length" => self.request_length.to_string(),
+            "request_time" => format!("{:.3}", self.request_time_secs),
+            "upstream_addr" => self.upstream_addr.clone().unwrap_or_else(|| "-".into()),
+            "upstream_status" => self
+                .upstream_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".into()),
+            "upstream_response_time" => self
+                .upstream_response_time_secs
+                .map(|t| format!("{t:.3}"))
+                .unwrap_or_else(|| "-".into()),
+            "upstream_cache_status" => self.cache_status.unwrap_or("-").to_owned(),
+            "ssl_protocol" => self.ssl_protocol.unwrap_or("-").to_owned(),
+            "ssl_cipher" => self.ssl_cipher.clone().unwrap_or_else(|| "-".into()),
+            "time_iso8601" => Utc::now().to_rfc3339(),
+            "time_local" => Utc::now().format("%d/%b/%Y:%H:%M:%S +0000").to_string(),
+            "servu_version" | "nginx_version" | "angie_version" => env!("CARGO_PKG_VERSION").to_owned(),
+            _ => {
+                if let Some(hdr) = name.strip_prefix("http_") {
+                    let header_name = hdr.replace('_', "-");
+                    return self
+                        .headers
+                        .get(header_name.as_str())
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                }
+                if let Some(arg_key) = name.strip_prefix("arg_") {
+                    if let Some(query) = self.uri.query() {
+                        for pair in query.split('&') {
+                            let mut kv = pair.splitn(2, '=');
+                            if let Some(k) = kv.next()
+                                && k.eq_ignore_ascii_case(arg_key)
+                            {
+                                return kv.next().unwrap_or("").to_owned();
+                            }
+                        }
+                    }
+                    return String::new();
+                }
+                if let Some(cookie_name) = name.strip_prefix("cookie_") {
+                    if let Some(cookie_hdr) = self
+                        .headers
+                        .get(http::header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        for part in cookie_hdr.split(';') {
+                            let mut kv = part.trim().splitn(2, '=');
+                            if let Some(k) = kv.next()
+                                && k == cookie_name
+                            {
+                                return kv.next().unwrap_or("").to_owned();
+                            }
+                        }
+                    }
+                    return String::new();
+                }
+                String::new()
+            }
+        }
+    }
+
+    /// Interpolate NGINX `$var` and `${var}` placeholders inside `template`.
+    /// Fast path returns `template` unchanged with zero extra scanning if `$` is absent.
+    pub fn interpolate(&self, template: &str) -> String {
+        if !template.contains('$') {
+            return template.to_owned();
+        }
+        let mut out = String::with_capacity(template.len() + 32);
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    if let Some(end_rel) = template[i + 2..].find('}') {
+                        let var_name = &template[i + 2..i + 2 + end_rel];
+                        out.push_str(&self.get_var(var_name));
+                        i += 3 + end_rel;
+                        continue;
+                    }
+                } else {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > start {
+                        let var_name = &template[start..end];
+                        out.push_str(&self.get_var(var_name));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            let ch = template[i..].chars().next().unwrap_or('$');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}

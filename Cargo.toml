@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/servu-core",
+    "crates/servu-config",
+    "crates/servu-upstream",
+    "crates/servu-cache",
+    "crates/servu-security",
+    "crates/servu-proxy",
+    "crates/servu-stream",
+    "crates/servu-api",
+    "crates/servu",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "BSD-2-Clause"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+servu-core = { path = "crates/servu-core" }
+servu-config = { path = "crates/servu-config" }
+servu-upstream = { path = "crates/servu-upstream" }
+servu-cache = { path = "crates/servu-cache" }
+servu-security = { path = "crates/servu-security" }
+servu-proxy = { path = "crates/servu-proxy" }
+servu-stream = { path = "crates/servu-stream" }
+servu-api = { path = "crates/servu-api" }
+
+tokio = { version = "1.43", features = ["full"] }
+bytes = "1.10"
+http = "1.2"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1.10", features = ["tokio", "server", "server-auto", "client", "client-legacy", "service"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.11"
+rcgen = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+socket2 = { version = "0.5", features = ["all"] }
+arc-swap = "1.7"
+dashmap = "6.1"
+ahash = "0.8"
+crossbeam-utils = "0.8"
+parking_lot = "0.12"
+regex = "1.11"
+glob = "0.3"
+ipnet = { version = "2.11", features = ["serde"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hmac = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+thiserror = "2.0"
+anyhow = "1.0"
+rand = "0.8"
+httpdate = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+percent-encoding = "2.3"
+nix = { version = "0.29", features = ["signal", "process"] }
+tempfile = "3.17"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
