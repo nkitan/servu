@@ -5,10 +5,13 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ahash::RandomState;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use http::header::HeaderValue;
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use percent_encoding::percent_decode_str;
@@ -21,6 +24,25 @@ use crate::body::{ServuBody, empty_body, full_body, stream_reader_body};
 /// Files up to 64 KiB are read in the same blocking syscall batch as `open` + `fstat`
 /// (eliminating extra threadpool round-trips); larger files stream in 64 KiB chunks.
 const SMALL_FILE_INLINE_CAP: u64 = 64 * 1024;
+const OPEN_FILE_CACHE_MAX_ENTRIES: usize = 4_096;
+const OPEN_FILE_CACHE_TTL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone)]
+struct CachedSmallFile {
+    data: Bytes,
+    file_len: u64,
+    etag: String,
+    etag_hv: HeaderValue,
+    last_mod_hv: HeaderValue,
+    ext_lower: Option<String>,
+    cached_at: Instant,
+}
+
+fn open_file_cache() -> &'static DashMap<(PathBuf, String), CachedSmallFile, RandomState> {
+    static CACHE: OnceLock<DashMap<(PathBuf, String), CachedSmallFile, RandomState>> =
+        OnceLock::new();
+    CACHE.get_or_init(DashMap::default)
+}
 
 /// Outcome of attempting to serve a static file or `try_files` candidate.
 #[derive(Debug)]
@@ -150,9 +172,27 @@ pub async fn serve_static_location(
         return StaticServeOutcome::NotFound;
     };
 
+    // Bounded 200ms open_file_cache fast path for small assets (<= 64 KiB): zero spawn_blocking!
+    if !has_range {
+        let cache = open_file_cache();
+        let cache_key = (base_dir.clone(), rel_path.clone());
+        if let Some(entry) = cache.get(&cache_key)
+            && entry.cached_at.elapsed() < OPEN_FILE_CACHE_TTL
+        {
+            return StaticServeOutcome::Response(build_cached_file_response(
+                entry.value(),
+                method,
+                headers,
+                loc,
+                mime_types,
+                default_type,
+            ));
+        }
+    }
+
     match open_contained_asset(
-        base_dir,
-        rel_path,
+        base_dir.clone(),
+        rel_path.clone(),
         loc.index.clone(),
         is_head,
         has_range,
@@ -164,17 +204,48 @@ pub async fn serve_static_location(
             meta,
             data,
             ext_lower,
-        } => StaticServeOutcome::Response(build_file_response(
-            &meta,
-            Some(data),
-            None,
-            ext_lower.as_deref(),
-            method,
-            headers,
-            loc,
-            mime_types,
-            default_type,
-        )),
+        } => {
+            if !is_head && !has_range {
+                let cache = open_file_cache();
+                if cache.len() < OPEN_FILE_CACHE_MAX_ENTRIES {
+                    let file_len = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let mtime_secs = mtime
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let etag = format!("\"{mtime_secs:x}-{file_len:x}\"");
+                    if let (Ok(etag_hv), Ok(last_mod_hv)) = (
+                        HeaderValue::from_str(&etag),
+                        HeaderValue::from_str(&httpdate::fmt_http_date(mtime)),
+                    ) {
+                        cache.insert(
+                            (base_dir, rel_path),
+                            CachedSmallFile {
+                                data: data.clone(),
+                                file_len,
+                                etag,
+                                etag_hv,
+                                last_mod_hv,
+                                ext_lower: ext_lower.clone(),
+                                cached_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+            }
+            StaticServeOutcome::Response(build_file_response(
+                &meta,
+                Some(data),
+                None,
+                ext_lower.as_deref(),
+                method,
+                headers,
+                loc,
+                mime_types,
+                default_type,
+            ))
+        }
         OpenedAsset::StreamFile {
             meta,
             file,
@@ -324,6 +395,55 @@ fn finish_open_file(
         file,
         ext_lower,
     }
+}
+
+fn build_cached_file_response(
+    cached: &CachedSmallFile,
+    method: &Method,
+    headers: &HeaderMap,
+    loc: &LocationConfig,
+    mime_types: &HashMap<String, String>,
+    default_type: &str,
+) -> Response<ServuBody> {
+    if loc.etag
+        && let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+        && (inm.trim() == "*" || inm.contains(&cached.etag))
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, cached.etag_hv.clone())
+            .header(header::LAST_MODIFIED, cached.last_mod_hv.clone())
+            .body(empty_body())
+            .unwrap_or_else(|_| simple_status(StatusCode::NOT_MODIFIED));
+    }
+
+    let content_type = cached
+        .ext_lower
+        .as_deref()
+        .and_then(|ext| mime_types.get(ext))
+        .map(String::as_str)
+        .unwrap_or(default_type);
+
+    let body = if *method == Method::HEAD {
+        empty_body()
+    } else {
+        full_body(cached.data.clone())
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, cached.file_len)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::LAST_MODIFIED, cached.last_mod_hv.clone());
+    if loc.etag {
+        builder = builder.header(header::ETAG, cached.etag_hv.clone());
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| simple_status(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 #[allow(clippy::too_many_arguments)]

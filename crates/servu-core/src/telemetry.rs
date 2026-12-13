@@ -2,13 +2,55 @@
 //! NGINX Plus `/api/9/*`, HAProxy `/stats`, and Prometheus `/metrics`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::RandomState;
 use chrono::Utc;
 use crossbeam_utils::CachePadded;
 use dashmap::DashMap;
 use serde::Serialize;
+
+const SHARD_COUNT: usize = 64;
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TLS_SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (SHARD_COUNT - 1);
+}
+
+#[inline]
+fn current_shard() -> usize {
+    TLS_SHARD.with(|&s| s)
+}
+
+/// 64-stripe cache-line-padded atomic counter eliminating cross-core MESI contention on hot paths.
+#[derive(Debug)]
+pub struct ShardedCounter {
+    stripes: Box<[CachePadded<AtomicU64>; SHARD_COUNT]>,
+}
+
+impl Default for ShardedCounter {
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0)))),
+        }
+    }
+}
+
+impl ShardedCounter {
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        self.stripes[current_shard()].fetch_add(val, order)
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> u64 {
+        let mut total = 0_u64;
+        for s in self.stripes.iter() {
+            total = total.wrapping_add(s.load(order));
+        }
+        total
+    }
+}
 
 /// Global connection & SSL statistics across all worker tasks.
 #[derive(Debug)]
@@ -23,7 +65,7 @@ pub struct GlobalStats {
     pub connections_active: CachePadded<AtomicU64>,
     pub connections_idle: CachePadded<AtomicU64>,
 
-    pub requests_total: CachePadded<AtomicU64>,
+    pub requests_total: ShardedCounter,
     pub requests_current: CachePadded<AtomicU64>,
 
     pub ssl_handshakes: CachePadded<AtomicU64>,
@@ -43,7 +85,7 @@ impl Default for GlobalStats {
             connections_dropped: CachePadded::new(AtomicU64::new(0)),
             connections_active: CachePadded::new(AtomicU64::new(0)),
             connections_idle: CachePadded::new(AtomicU64::new(0)),
-            requests_total: CachePadded::new(AtomicU64::new(0)),
+            requests_total: ShardedCounter::default(),
             requests_current: CachePadded::new(AtomicU64::new(0)),
             ssl_handshakes: CachePadded::new(AtomicU64::new(0)),
             ssl_handshakes_failed: CachePadded::new(AtomicU64::new(0)),
@@ -53,20 +95,39 @@ impl Default for GlobalStats {
 }
 
 /// Per-HTTP `status_zone` counters (shared schema for `server_zones` and `location_zones`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HttpZoneStats {
     pub processing: CachePadded<AtomicU64>,
-    pub requests: CachePadded<AtomicU64>,
+    pub requests: ShardedCounter,
     pub responses_1xx: CachePadded<AtomicU64>,
-    pub responses_2xx: CachePadded<AtomicU64>,
+    pub responses_2xx: ShardedCounter,
     pub responses_3xx: CachePadded<AtomicU64>,
     pub responses_4xx: CachePadded<AtomicU64>,
     pub responses_5xx: CachePadded<AtomicU64>,
-    pub responses_total: CachePadded<AtomicU64>,
+    pub responses_total: ShardedCounter,
     pub discarded: CachePadded<AtomicU64>,
-    pub received_bytes: CachePadded<AtomicU64>,
-    pub sent_bytes: CachePadded<AtomicU64>,
-    pub status_codes: DashMap<u16, Arc<AtomicU64>, RandomState>,
+    pub received_bytes: ShardedCounter,
+    pub sent_bytes: ShardedCounter,
+    status_codes_flat: Box<[AtomicU64; 500]>,
+}
+
+impl Default for HttpZoneStats {
+    fn default() -> Self {
+        Self {
+            processing: CachePadded::new(AtomicU64::new(0)),
+            requests: ShardedCounter::default(),
+            responses_1xx: CachePadded::new(AtomicU64::new(0)),
+            responses_2xx: ShardedCounter::default(),
+            responses_3xx: CachePadded::new(AtomicU64::new(0)),
+            responses_4xx: CachePadded::new(AtomicU64::new(0)),
+            responses_5xx: CachePadded::new(AtomicU64::new(0)),
+            responses_total: ShardedCounter::default(),
+            discarded: CachePadded::new(AtomicU64::new(0)),
+            received_bytes: ShardedCounter::default(),
+            sent_bytes: ShardedCounter::default(),
+            status_codes_flat: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
 }
 
 impl HttpZoneStats {
@@ -104,24 +165,19 @@ impl HttpZoneStats {
                 self.discarded.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if let Some(counter) = self.status_codes.get(&status) {
-            counter.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.status_codes
-                .entry(status)
-                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-                .fetch_add(1, Ordering::Relaxed);
+        if (100..=599).contains(&status) {
+            self.status_codes_flat[(status - 100) as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Produce a serializable snapshot matching Angie / NGINX+ JSON schema.
     pub fn snapshot(&self) -> HttpZoneSnapshot {
         let mut codes = std::collections::BTreeMap::new();
-        for entry in self.status_codes.iter() {
-            codes.insert(
-                entry.key().to_string(),
-                entry.value().load(Ordering::Relaxed),
-            );
+        for (idx, atom) in self.status_codes_flat.iter().enumerate() {
+            let val = atom.load(Ordering::Relaxed);
+            if val > 0 {
+                codes.insert((idx + 100).to_string(), val);
+            }
         }
         HttpZoneSnapshot {
             processing: self.processing.load(Ordering::Relaxed),

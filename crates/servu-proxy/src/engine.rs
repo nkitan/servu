@@ -68,6 +68,8 @@ pub struct ProxyRuntimeState {
     pub http_pool: Client<HttpConnector, ServuBody>,
     pub tls_client_noverify: Arc<ClientConfig>,
     pub tls_client_verify: Arc<ClientConfig>,
+    pub max_body_limit: usize,
+    pub server_header_value: Option<HeaderValue>,
     pub access_loggers: Mutex<HashMap<PathBuf, Arc<Mutex<File>>>>,
 }
 
@@ -95,7 +97,25 @@ impl ProxyRuntimeState {
             .pool_max_idle_per_host(64)
             .build(connector);
 
-        let router = CompiledHttpRouter::compile(&config.http);
+        let router = CompiledHttpRouter::compile(&config.http, &telemetry);
+        let max_body_limit = compute_max_request_body(&config);
+        let server_header_value = match &config.http.server_tokens {
+            ServerTokens::On => {
+                HeaderValue::from_str(&format!("servu/{}", env!("CARGO_PKG_VERSION"))).ok()
+            }
+            ServerTokens::Build => {
+                HeaderValue::from_str(&format!("servu/{} (pure-rust)", env!("CARGO_PKG_VERSION")))
+                    .ok()
+            }
+            ServerTokens::Off => Some(HeaderValue::from_static("servu")),
+            ServerTokens::Custom(s) => {
+                if s.is_empty() {
+                    None
+                } else {
+                    HeaderValue::from_str(s).ok()
+                }
+            }
+        };
 
         Arc::new(Self {
             config,
@@ -109,6 +129,8 @@ impl ProxyRuntimeState {
             http_pool,
             tls_client_noverify: build_upstream_tls_client_config(false),
             tls_client_verify: build_upstream_tls_client_config(true),
+            max_body_limit,
+            server_header_value,
             access_loggers: Mutex::new(HashMap::new()),
         })
     }
@@ -339,12 +361,7 @@ pub async fn process_http_request(
         ctx.custom_vars.insert(k.clone(), val);
     }
 
-    let srv_zone_name = vhost
-        .config
-        .status_zone
-        .as_deref()
-        .unwrap_or(server_name.as_str());
-    let srv_zone = state.telemetry.server_zone(srv_zone_name);
+    let srv_zone = &vhost.server_zone;
     srv_zone.on_request_start(req_bytes_approx);
 
     let mut loc_zone_tracker = None;
@@ -2332,32 +2349,40 @@ fn apply_location_headers(
     }
 }
 
+fn compute_max_request_body(cfg: &ServuConfig) -> usize {
+    const HARD_CAP: u64 = 1 << 30;
+    let mut max = cfg.http.client_max_body_size;
+    let mut unlimited = max == 0;
+    for srv in &cfg.http.servers {
+        for v in std::iter::once(srv.client_max_body_size)
+            .chain(srv.locations.iter().map(|l| l.client_max_body_size))
+            .flatten()
+        {
+            unlimited |= v == 0;
+            max = max.max(v);
+        }
+    }
+    if unlimited {
+        HARD_CAP as usize
+    } else {
+        max.min(HARD_CAP) as usize
+    }
+}
+
 fn finalize_common_headers(
     state: &ProxyRuntimeState,
     ctx: &RequestContext,
     advertise_h3_port: Option<u16>,
     resp: &mut Response<ServuBody>,
 ) {
-    let server_val = match &state.config.http.server_tokens {
-        ServerTokens::On => Some(format!("servu/{}", env!("CARGO_PKG_VERSION"))),
-        ServerTokens::Build => Some(format!("servu/{} (pure-rust)", env!("CARGO_PKG_VERSION"))),
-        ServerTokens::Off => Some("servu".into()),
-        ServerTokens::Custom(s) => {
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
-        }
-    };
-
-    if let Some(sv) = server_val
-        && let Ok(hv) = HeaderValue::from_str(&sv)
-    {
-        resp.headers_mut().entry(header::SERVER).or_insert(hv);
+    if let Some(ref hv) = state.server_header_value {
+        resp.headers_mut()
+            .entry(header::SERVER)
+            .or_insert_with(|| hv.clone());
     }
 
     if state.config.http.generate_request_id
+        && !ctx.request_id.is_empty()
         && let Ok(hv) = HeaderValue::from_str(&ctx.request_id)
     {
         resp.headers_mut()

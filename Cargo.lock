@@ -1915,7 +1915,6 @@ dependencies = [
  "dashmap",
  "http",
  "ipnet",
- "rand 0.8.8",
  "serde",
  "thiserror",
 ]
@@ -1929,6 +1928,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "dashmap",
  "flate2",
  "futures-util",
  "h3",

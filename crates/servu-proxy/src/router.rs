@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use ahash::AHashMap;
 use ipnet::IpNet;
@@ -12,6 +13,7 @@ use servu_config::{
     RewriteFlag, RewriteRule, SplitClientsConfig,
 };
 use servu_core::net::normalize_ip;
+use servu_core::telemetry::{HttpZoneStats, TelemetryRegistry};
 use servu_core::variables::RequestContext;
 
 /// Pre-compiled rewrite rule with zero runtime regex compilation overhead.
@@ -45,6 +47,8 @@ pub struct CompiledLocation {
 #[derive(Debug, Clone)]
 pub struct CompiledVirtualServer {
     pub config: HttpServerConfig,
+    pub primary_server_name: String,
+    pub server_zone: Arc<HttpZoneStats>,
     pub rewrites: Vec<CompiledRewrite>,
     pub locations: Vec<CompiledLocation>,
     exact_locations: AHashMap<String, usize>,
@@ -55,7 +59,17 @@ pub struct CompiledVirtualServer {
 }
 
 impl CompiledVirtualServer {
-    pub fn compile(cfg: &HttpServerConfig) -> Self {
+    pub fn compile(cfg: &HttpServerConfig, telemetry: &TelemetryRegistry) -> Self {
+        let primary_server_name = cfg
+            .server_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "_".into());
+        let zone_name = cfg
+            .status_zone
+            .as_deref()
+            .unwrap_or(primary_server_name.as_str());
+        let server_zone = telemetry.server_zone(zone_name);
         let rewrites = cfg
             .rewrites
             .iter()
@@ -112,6 +126,8 @@ impl CompiledVirtualServer {
 
         Self {
             config: cfg.clone(),
+            primary_server_name,
+            server_zone,
             rewrites,
             locations,
             exact_locations,
@@ -257,12 +273,12 @@ pub struct CompiledHttpRouter {
 }
 
 impl CompiledHttpRouter {
-    pub fn compile(http: &HttpConfig) -> Self {
+    pub fn compile(http: &HttpConfig, telemetry: &TelemetryRegistry) -> Self {
         let mut servers = Vec::with_capacity(http.servers.len());
         let mut by_port: HashMap<u16, PortVhostTable> = HashMap::new();
 
         for (srv_idx, srv_cfg) in http.servers.iter().enumerate() {
-            servers.push(CompiledVirtualServer::compile(srv_cfg));
+            servers.push(CompiledVirtualServer::compile(srv_cfg, telemetry));
 
             for listen in &srv_cfg.listens {
                 let port = listen.addr.port();
