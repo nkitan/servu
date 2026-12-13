@@ -213,8 +213,18 @@ pub async fn execute_fastcgi(
         }
 
         match rec_type {
-            FCGI_STDOUT => stdout.extend_from_slice(&payload[..content_len]),
-            FCGI_STDERR => stderr.extend_from_slice(&payload[..content_len]),
+            FCGI_STDOUT => {
+                if stdout.len() + content_len > 64 * 1024 * 1024 {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                stdout.extend_from_slice(&payload[..content_len]);
+            }
+            FCGI_STDERR => {
+                let remaining = (64 * 1024_usize).saturating_sub(stderr.len());
+                if remaining > 0 {
+                    stderr.extend_from_slice(&payload[..content_len.min(remaining)]);
+                }
+            }
             FCGI_END_REQUEST => break,
             _ => {}
         }

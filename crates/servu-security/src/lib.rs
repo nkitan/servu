@@ -36,6 +36,7 @@ pub struct RateLimitZone {
     pub stats: Arc<LimitReqZoneStats>,
     origin: Instant,
     emission_interval_ns: u64,
+    max_entries: usize,
     /// Per-key Theoretical Arrival Time (`TAT`) in nanoseconds since `self.origin`.
     tats: DashMap<String, AtomicU64, RandomState>,
 }
@@ -44,11 +45,13 @@ impl RateLimitZone {
     pub fn new(config: LimitReqZoneConfig, stats: Arc<LimitReqZoneStats>) -> Arc<Self> {
         let interval_ns =
             ((1_000_000_000.0 / config.rate_per_sec.max(0.001)).round() as u64).max(1);
+        let max_entries = ((config.max_size_bytes / 128) as usize).clamp(4_096, 1_000_000);
         Arc::new(Self {
             config,
             stats,
             origin: Instant::now(),
             emission_interval_ns: interval_ns,
+            max_entries,
             tats: DashMap::default(),
         })
     }
@@ -58,6 +61,19 @@ impl RateLimitZone {
         let now_ns = self.origin.elapsed().as_nanos() as u64;
         let t = self.emission_interval_ns;
         let burst_allowance_ns = u64::from(burst) * t;
+
+        if self.tats.len() >= self.max_entries && !self.tats.contains_key(key) {
+            let stale: Vec<String> = self
+                .tats
+                .iter()
+                .filter(|e| e.value().load(Ordering::Relaxed) <= now_ns)
+                .take(128)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in stale {
+                self.tats.remove(&k);
+            }
+        }
 
         let entry = self
             .tats
@@ -108,6 +124,7 @@ impl RateLimitZone {
 pub struct ConnLimitZone {
     pub config: LimitConnZoneConfig,
     pub stats: Arc<LimitConnZoneStats>,
+    max_entries: usize,
     counts: DashMap<String, Arc<AtomicU64>, RandomState>,
 }
 
@@ -127,14 +144,28 @@ impl Drop for ConnLimitGuard {
 
 impl ConnLimitZone {
     pub fn new(config: LimitConnZoneConfig, stats: Arc<LimitConnZoneStats>) -> Arc<Self> {
+        let max_entries = ((config.max_size_bytes / 128) as usize).clamp(4_096, 1_000_000);
         Arc::new(Self {
             config,
             stats,
+            max_entries,
             counts: DashMap::default(),
         })
     }
 
     pub fn try_acquire(&self, key: &str, max_conns: u32, dry_run: bool) -> Option<ConnLimitGuard> {
+        if self.counts.len() >= self.max_entries && !self.counts.contains_key(key) {
+            let idle: Vec<String> = self
+                .counts
+                .iter()
+                .filter(|e| e.value().load(Ordering::Relaxed) == 0)
+                .take(128)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in idle {
+                self.counts.remove(&k);
+            }
+        }
         let counter = Arc::clone(
             self.counts
                 .entry(key.to_owned())

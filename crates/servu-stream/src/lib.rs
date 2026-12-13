@@ -258,6 +258,10 @@ async fn run_udp(
                 zone.received_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 let existing = sessions.lock().await.get(&peer).cloned();
                 let up_sock = if let Some(s) = existing { s } else {
+                    if sessions.lock().await.len() >= 16_384 {
+                        zone.discarded.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let Some((addr, _lease)) = pick_backend(&srv, &upstreams, None, peer).await else {
                         continue;
                     };

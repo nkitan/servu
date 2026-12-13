@@ -405,8 +405,14 @@ impl UpstreamCluster {
         }
     }
 
-    /// Record a learned session ID (`sticky learn`) mapping to `peer_id`.
+    /// Record a learned session ID (`sticky learn`) mapping to `peer_id` (bounded at 65,536 entries).
     pub fn record_learned_session(&self, session_token: String, peer_id: u64) {
+        if self.learned_sessions.len() >= 65_536
+            && !self.learned_sessions.contains_key(&session_token)
+            && let Some(first) = self.learned_sessions.iter().next().map(|e| e.key().clone())
+        {
+            self.learned_sessions.remove(&first);
+        }
         self.learned_sessions.insert(session_token, peer_id);
     }
 

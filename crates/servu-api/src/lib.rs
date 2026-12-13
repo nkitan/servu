@@ -85,6 +85,35 @@ impl AddServerPayload {
     }
 }
 
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn prom_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn json_response(status: StatusCode, body: &Value) -> Response<Bytes> {
     let payload = serde_json::to_vec_pretty(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
@@ -627,7 +656,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     out.push_str(&format!(
         "# HELP servu_build_info Servu version and node metadata.\n# TYPE servu_build_info gauge\nservu_build_info{{version=\"{}\",node=\"{}\"}} 1\n",
         env!("CARGO_PKG_VERSION"),
-        ctx.config.global.envoy_node_id
+        prom_escape(&ctx.config.global.envoy_node_id)
     ));
 
     out.push_str(&format!(
@@ -668,7 +697,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     ));
 
     for entry in ctx.telemetry.http_server_zones.iter() {
-        let z = entry.key();
+        let z = prom_escape(entry.key());
         let snap = entry.value().snapshot();
         out.push_str(&format!(
             "servu_http_server_zone_requests_total{{zone=\"{z}\"}} {}\n",
@@ -700,7 +729,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     }
 
     for entry in ctx.upstreams.http_clusters.iter() {
-        let u = entry.key();
+        let u = prom_escape(entry.key());
         let snap = entry.value().snapshot();
         out.push_str(&format!(
             "servu_http_upstream_circuit_breaker_overflows_total{{upstream=\"{u}\"}} {}\n",
@@ -711,26 +740,26 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
             snap.queue.size
         ));
         for peer in &snap.peers {
+            let srv_lbl = prom_escape(&peer.server);
             let up_val = u8::from(peer.state == "up" || peer.state == "recovering");
             out.push_str(&format!(
-                "servu_http_upstream_peer_up{{upstream=\"{u}\",server=\"{}\"}} {up_val}\n",
-                peer.server
+                "servu_http_upstream_peer_up{{upstream=\"{u}\",server=\"{srv_lbl}\"}} {up_val}\n"
             ));
             out.push_str(&format!(
-                "servu_http_upstream_peer_active{{upstream=\"{u}\",server=\"{}\"}} {}\n",
-                peer.server, peer.active
+                "servu_http_upstream_peer_active{{upstream=\"{u}\",server=\"{srv_lbl}\"}} {}\n",
+                peer.active
             ));
             out.push_str(&format!(
-                "servu_http_upstream_peer_requests_total{{upstream=\"{u}\",server=\"{}\"}} {}\n",
-                peer.server, peer.requests
+                "servu_http_upstream_peer_requests_total{{upstream=\"{u}\",server=\"{srv_lbl}\"}} {}\n",
+                peer.requests
             ));
             out.push_str(&format!(
-                "servu_http_upstream_peer_ewma_latency_microseconds{{upstream=\"{u}\",server=\"{}\"}} {}\n",
-                peer.server, peer.ewma_latency_us
+                "servu_http_upstream_peer_ewma_latency_microseconds{{upstream=\"{u}\",server=\"{srv_lbl}\"}} {}\n",
+                peer.ewma_latency_us
             ));
             out.push_str(&format!(
-                "servu_http_upstream_peer_outlier_ejections_total{{upstream=\"{u}\",server=\"{}\"}} {}\n",
-                peer.server, peer.outlier_ejections
+                "servu_http_upstream_peer_outlier_ejections_total{{upstream=\"{u}\",server=\"{srv_lbl}\"}} {}\n",
+                peer.outlier_ejections
             ));
         }
     }
@@ -819,7 +848,7 @@ pub fn handle_haproxy_stats(ctx: &ApiContext, query: Option<&str>) -> Response<B
 
     let mut rows = String::new();
     for entry in ctx.upstreams.http_clusters.iter() {
-        let cluster_name = entry.key();
+        let cluster_name = html_escape(entry.key());
         let snap = entry.value().snapshot();
         for p in &snap.peers {
             let color = match p.state.as_str() {
@@ -829,8 +858,8 @@ pub fn handle_haproxy_stats(ctx: &ApiContext, query: Option<&str>) -> Response<B
             };
             rows.push_str(&format!(
                 "<tr><td>{cluster_name}</td><td>{}</td><td style='color:{color};font-weight:700'>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} us</td><td>{}</td><td>{}</td></tr>",
-                p.server,
-                p.state.to_uppercase(),
+                html_escape(&p.server),
+                html_escape(&p.state.to_uppercase()),
                 p.weight,
                 p.active,
                 p.requests,
@@ -876,7 +905,7 @@ th {{ background: #0284c7; color: #fff; text-transform: uppercase; font-size: 0.
 </body>
 </html>"#,
         ver = env!("CARGO_PKG_VERSION"),
-        node = ctx.config.global.envoy_node_id,
+        node = html_escape(&ctx.config.global.envoy_node_id),
         pid = std::process::id(),
         gen_num = g.reload_generation.load(Ordering::Relaxed),
         active = g.connections_active.load(Ordering::Relaxed),
