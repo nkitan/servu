@@ -45,6 +45,24 @@ servu -s reload                # SIGHUP: reload configuration
 The repository holds this tree under [`etc/servu`](etc/servu), plus a systemd unit in
 [`packaging/systemd`](packaging/systemd).
 
+## Docker
+
+```sh
+# Build the hardened non-root production image
+docker build -t servu:local .
+
+# Run standalone on port 8080
+docker run --rm -p 8080:8080 --read-only --cap-drop=ALL servu:local
+
+# Or launch the full load-balancing + HTTP/2 + HTTP/3 example stack
+docker compose up --build
+```
+
+With `docker compose up`, try:
+- `http://localhost:8080/` (static site) and `http://localhost:8080/app/` (load-balanced & cached proxy to `backend-a` / `backend-b`)
+- `https://localhost:8443/app/` (HTTP/2 & HTTP/3 QUIC)
+- `http://localhost:8080/status/`, `http://localhost:8080/api/9/`, `http://localhost:8080/metrics`, `http://localhost:8080/stats`
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
