@@ -85,23 +85,23 @@ pub fn parse_size_bytes(raw: &str) -> Result<u64> {
         return Err(ServuError::ConfigValidation("empty byte size value".into()));
     }
     let lower = s.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(v) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
-        (v, 1024_u64)
-    } else if let Some(v) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
-        (v, 1024_u64 * 1024)
-    } else if let Some(v) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
-        (v, 1024_u64 * 1024 * 1024)
-    } else if let Some(v) = lower.strip_suffix('b') {
-        (v, 1_u64)
-    } else {
-        (lower.as_str(), 1_u64)
-    };
+    let (num_str, mult) =
+        if let Some(v) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
+            (v, 1024_u64)
+        } else if let Some(v) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
+            (v, 1024_u64 * 1024)
+        } else if let Some(v) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
+            (v, 1024_u64 * 1024 * 1024)
+        } else if let Some(v) = lower.strip_suffix('b') {
+            (v, 1_u64)
+        } else {
+            (lower.as_str(), 1_u64)
+        };
     let val = num_str.trim().parse::<u64>().map_err(|_| {
         ServuError::ConfigValidation(format!("invalid byte size specification '{raw}'"))
     })?;
-    val.checked_mul(mult).ok_or_else(|| {
-        ServuError::ConfigValidation(format!("byte size overflow in '{raw}'"))
-    })
+    val.checked_mul(mult)
+        .ok_or_else(|| ServuError::ConfigValidation(format!("byte size overflow in '{raw}'")))
 }
 
 /// Parse NGINX/HAProxy/Envoy duration literals (`500ms`, `30s`, `5m`, `2h`, `7d`, `1y`, or composite `1m30s`).
@@ -162,9 +162,8 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
         total_ms += (num * mult_ms).round() as u128;
     }
 
-    let millis = u64::try_from(total_ms).map_err(|_| {
-        ServuError::ConfigValidation(format!("duration too large in '{raw}'"))
-    })?;
+    let millis = u64::try_from(total_ms)
+        .map_err(|_| ServuError::ConfigValidation(format!("duration too large in '{raw}'")))?;
     Ok(Duration::from_millis(millis))
 }
 
@@ -172,9 +171,9 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
 pub fn parse_rate_per_sec(raw: &str) -> Result<f64> {
     let s = raw.trim().strip_prefix("rate=").unwrap_or(raw.trim());
     if let Some(num) = s.strip_suffix("r/s") {
-        let val: f64 = num.parse().map_err(|_| {
-            ServuError::ConfigValidation(format!("invalid rate '{raw}'"))
-        })?;
+        let val: f64 = num
+            .parse()
+            .map_err(|_| ServuError::ConfigValidation(format!("invalid rate '{raw}'")))?;
         if val <= 0.0 {
             return Err(ServuError::ConfigValidation(format!(
                 "rate must be positive in '{raw}'"
@@ -182,9 +181,9 @@ pub fn parse_rate_per_sec(raw: &str) -> Result<f64> {
         }
         Ok(val)
     } else if let Some(num) = s.strip_suffix("r/m") {
-        let val: f64 = num.parse().map_err(|_| {
-            ServuError::ConfigValidation(format!("invalid rate '{raw}'"))
-        })?;
+        let val: f64 = num
+            .parse()
+            .map_err(|_| ServuError::ConfigValidation(format!("invalid rate '{raw}'")))?;
         if val <= 0.0 {
             return Err(ServuError::ConfigValidation(format!(
                 "rate must be positive in '{raw}'"

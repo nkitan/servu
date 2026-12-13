@@ -66,7 +66,8 @@ fn parse_cli() -> std::result::Result<Cli, String> {
                 if !rest.is_empty() {
                     return Ok(rest.to_owned());
                 }
-                args.next().ok_or_else(|| format!("option \"-{name}\" requires parameter"))
+                args.next()
+                    .ok_or_else(|| format!("option \"-{name}\" requires parameter"))
             };
             match ch {
                 '?' | 'h' => cli.help = true,
@@ -133,12 +134,17 @@ fn main() -> ExitCode {
         eprintln!("servu version: servu/{VERSION}");
         if cli.version_verbose {
             eprintln!("built with rustc (pure Rust: tokio, hyper, rustls, quinn)");
-            eprintln!("configure arguments: --prefix=/etc/servu --conf-path=/etc/servu/servu.conf --pid-path=/run/servu.pid --error-log-path=/var/log/servu/error.log --http-log-path=/var/log/servu/access.log");
+            eprintln!(
+                "configure arguments: --prefix=/etc/servu --conf-path=/etc/servu/servu.conf --pid-path=/run/servu.pid --error-log-path=/var/log/servu/error.log --http-log-path=/var/log/servu/access.log"
+            );
         }
         return ExitCode::SUCCESS;
     }
 
-    let conf = cli.conf.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_CONF));
+    let conf = cli
+        .conf
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONF));
     let (cfg, ast) = match load_config(&conf, cli.prefix.as_deref(), cli.globals.as_deref()) {
         Ok(v) => v,
         Err(e) => {
@@ -153,8 +159,14 @@ fn main() -> ExitCode {
             print!("{}", ast.render_dump());
         }
         if !cli.quiet {
-            eprintln!("servu: the configuration file {} syntax is ok", conf.display());
-            eprintln!("servu: configuration file {} test is successful", conf.display());
+            eprintln!(
+                "servu: the configuration file {} syntax is ok",
+                conf.display()
+            );
+            eprintln!(
+                "servu: configuration file {} test is successful",
+                conf.display()
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -227,7 +239,14 @@ fn build_state(
         &cfg.http.stick_tables,
         telemetry,
     );
-    ProxyRuntimeState::build(cfg, Arc::clone(telemetry), upstreams, caches, security, Arc::clone(keyvals))
+    ProxyRuntimeState::build(
+        cfg,
+        Arc::clone(telemetry),
+        upstreams,
+        caches,
+        security,
+        Arc::clone(keyvals),
+    )
 }
 
 fn start_health_checks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) {

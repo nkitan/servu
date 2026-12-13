@@ -37,7 +37,9 @@ pub async fn serve_static_location(
         return StaticServeOutcome::Response(simple_status(StatusCode::METHOD_NOT_ALLOWED));
     }
 
-    let decoded_path = percent_decode_str(uri_path).decode_utf8_lossy().into_owned();
+    let decoded_path = percent_decode_str(uri_path)
+        .decode_utf8_lossy()
+        .into_owned();
 
     // Handle `try_files $uri $uri/ /index.html` or `=404` or `@named`
     if !loc.try_files.is_empty() {
@@ -65,16 +67,30 @@ pub async fn serve_static_location(
                 && let Ok(meta) = fs::metadata(&fs_path).await
             {
                 if is_dir_check && meta.is_dir() {
-                    if let Some(resp) =
-                        try_serve_directory(&fs_path, method, headers, loc, mime_types, default_type)
-                            .await
+                    if let Some(resp) = try_serve_directory(
+                        &fs_path,
+                        method,
+                        headers,
+                        loc,
+                        mime_types,
+                        default_type,
+                    )
+                    .await
                     {
                         return StaticServeOutcome::Response(resp);
                     }
                 } else if !is_dir_check && meta.is_file() {
                     return StaticServeOutcome::Response(
-                        serve_regular_file(&fs_path, &meta, method, headers, loc, mime_types, default_type)
-                            .await,
+                        serve_regular_file(
+                            &fs_path,
+                            &meta,
+                            method,
+                            headers,
+                            loc,
+                            mime_types,
+                            default_type,
+                        )
+                        .await,
                     );
                 }
             }
@@ -128,7 +144,16 @@ pub async fn serve_static_location(
 
     if meta.is_file() {
         return StaticServeOutcome::Response(
-            serve_regular_file(&fs_path, &meta, method, headers, loc, mime_types, default_type).await,
+            serve_regular_file(
+                &fs_path,
+                &meta,
+                method,
+                headers,
+                loc,
+                mime_types,
+                default_type,
+            )
+            .await,
         );
     }
 
@@ -154,8 +179,16 @@ async fn try_serve_directory(
             && meta.is_file()
         {
             return Some(
-                serve_regular_file(&candidate, &meta, method, headers, loc, mime_types, default_type)
-                    .await,
+                serve_regular_file(
+                    &candidate,
+                    &meta,
+                    method,
+                    headers,
+                    loc,
+                    mime_types,
+                    default_type,
+                )
+                .await,
             );
         }
     }
@@ -181,7 +214,9 @@ async fn serve_regular_file(
     let last_mod_val = httpdate::fmt_http_date(mtime);
 
     if loc.etag
-        && let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
         && (inm.trim() == "*" || inm.contains(&etag_val))
     {
         return Response::builder()
@@ -316,10 +351,7 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
         if let Ok(meta) = entry.metadata().await {
             let is_dir = meta.is_dir();
             let size = meta.len();
-            let mtime: DateTime<Utc> = meta
-                .modified()
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-                .into();
+            let mtime: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
             items.push((name, is_dir, size, mtime));
         }
     }

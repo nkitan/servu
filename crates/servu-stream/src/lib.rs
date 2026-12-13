@@ -72,7 +72,10 @@ pub fn spawn_stream_listeners(
                     .map_err(|e| ServuError::io(format!("binding UDP '{}'", listen.addr), e))?;
                 sock.set_nonblocking(true)
                     .map_err(|e| ServuError::io("udp nonblocking", e))?;
-                bound.push(sock.local_addr().map_err(|e| ServuError::io("udp local_addr", e))?);
+                bound.push(
+                    sock.local_addr()
+                        .map_err(|e| ServuError::io("udp local_addr", e))?,
+                );
                 let sock = UdpSocket::from_std(sock).map_err(|e| ServuError::io("udp tokio", e))?;
                 tokio::spawn(run_udp(
                     Arc::new(sock),
@@ -87,7 +90,11 @@ pub fn spawn_stream_listeners(
                 std_l
                     .set_nonblocking(true)
                     .map_err(|e| ServuError::io("tcp nonblocking", e))?;
-                bound.push(std_l.local_addr().map_err(|e| ServuError::io("tcp local_addr", e))?);
+                bound.push(
+                    std_l
+                        .local_addr()
+                        .map_err(|e| ServuError::io("tcp local_addr", e))?,
+                );
                 let l = TcpListener::from_std(std_l).map_err(|e| ServuError::io("tcp tokio", e))?;
                 info!(addr = %listen.addr, "Bound Servu stream TCP listener");
                 tokio::spawn(run_tcp(
@@ -177,7 +184,8 @@ async fn handle_tcp(
     let mut sni = None;
     if srv.ssl_preread {
         let mut buf = vec![0_u8; 4096];
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), client.peek(&mut buf)).await {
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), client.peek(&mut buf)).await
+        {
             sni = parse_sni(&buf[..n]);
         }
     }
@@ -188,7 +196,8 @@ async fn handle_tcp(
     let connect = tokio::time::timeout(srv.proxy_connect_timeout, TcpStream::connect(&addr)).await;
     let Ok(Ok(mut backend)) = connect else {
         if let Some(l) = &lease {
-            l.cluster.record_outcome(&l.peer, None, t0.elapsed(), 0, 0, true);
+            l.cluster
+                .record_outcome(&l.peer, None, t0.elapsed(), 0, 0, true);
         }
         return 502;
     };
@@ -197,12 +206,20 @@ async fn handle_tcp(
     match srv.proxy_protocol_outbound {
         OutboundProxyProtocol::Off => {}
         OutboundProxyProtocol::V1 => {
-            if backend.write_all(&encode_proxy_v1(peer, local)).await.is_err() {
+            if backend
+                .write_all(&encode_proxy_v1(peer, local))
+                .await
+                .is_err()
+            {
                 return 502;
             }
         }
         OutboundProxyProtocol::V2 => {
-            if backend.write_all(&encode_proxy_v2(peer, local, false)).await.is_err() {
+            if backend
+                .write_all(&encode_proxy_v2(peer, local, false))
+                .await
+                .is_err()
+            {
                 return 502;
             }
         }
@@ -216,7 +233,8 @@ async fn handle_tcp(
     zone.received_bytes.fetch_add(sent, Ordering::Relaxed);
     zone.sent_bytes.fetch_add(recv, Ordering::Relaxed);
     if let Some(l) = &lease {
-        l.cluster.record_outcome(&l.peer, None, t0.elapsed(), sent, recv, false);
+        l.cluster
+            .record_outcome(&l.peer, None, t0.elapsed(), sent, recv, false);
     }
     200
 }

@@ -162,8 +162,22 @@ mod tests {
         assert_eq!(l2.peer.address, addr1);
 
         // Trigger Envoy Outlier Detection consecutive 5xx ejection on chosen peer
-        cluster.record_outcome(&l2.peer, Some(503), Duration::from_millis(5), 100, 100, false);
-        cluster.record_outcome(&l2.peer, Some(502), Duration::from_millis(5), 100, 100, false);
+        cluster.record_outcome(
+            &l2.peer,
+            Some(503),
+            Duration::from_millis(5),
+            100,
+            100,
+            false,
+        );
+        cluster.record_outcome(
+            &l2.peer,
+            Some(502),
+            Duration::from_millis(5),
+            100,
+            100,
+            false,
+        );
         drop(l2);
 
         let l3 = cluster

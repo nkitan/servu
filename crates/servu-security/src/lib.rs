@@ -42,7 +42,8 @@ pub struct RateLimitZone {
 
 impl RateLimitZone {
     pub fn new(config: LimitReqZoneConfig, stats: Arc<LimitReqZoneStats>) -> Arc<Self> {
-        let interval_ns = ((1_000_000_000.0 / config.rate_per_sec.max(0.001)).round() as u64).max(1);
+        let interval_ns =
+            ((1_000_000_000.0 / config.rate_per_sec.max(0.001)).round() as u64).max(1);
         Arc::new(Self {
             config,
             stats,
@@ -235,7 +236,10 @@ pub fn verify_basic_auth(auth_header: Option<&str>, user_file: &Path) -> bool {
     let Some(hdr) = auth_header else {
         return false;
     };
-    let Some(b64) = hdr.strip_prefix("Basic ").or_else(|| hdr.strip_prefix("basic ")) else {
+    let Some(b64) = hdr
+        .strip_prefix("Basic ")
+        .or_else(|| hdr.strip_prefix("basic "))
+    else {
         return false;
     };
     let Ok(decoded_bytes) = B64_STD.decode(b64.trim()) else {
@@ -494,10 +498,22 @@ mod tests {
         );
 
         // First request + burst of 2 with nodelay = 3 allowed immediately, 4th rejected
-        assert_eq!(zone.check("1.2.3.4", 2, true, false), RateLimitDecision::Allowed);
-        assert_eq!(zone.check("1.2.3.4", 2, true, false), RateLimitDecision::Allowed);
-        assert_eq!(zone.check("1.2.3.4", 2, true, false), RateLimitDecision::Allowed);
-        assert_eq!(zone.check("1.2.3.4", 2, true, false), RateLimitDecision::Rejected);
+        assert_eq!(
+            zone.check("1.2.3.4", 2, true, false),
+            RateLimitDecision::Allowed
+        );
+        assert_eq!(
+            zone.check("1.2.3.4", 2, true, false),
+            RateLimitDecision::Allowed
+        );
+        assert_eq!(
+            zone.check("1.2.3.4", 2, true, false),
+            RateLimitDecision::Allowed
+        );
+        assert_eq!(
+            zone.check("1.2.3.4", 2, true, false),
+            RateLimitDecision::Rejected
+        );
     }
 
     #[test]

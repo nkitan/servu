@@ -49,9 +49,7 @@ impl KeyValStore {
     }
 
     pub fn ensure_zone(&self, zone: &str) {
-        self.zones
-            .entry(zone.to_owned())
-            .or_insert_with(DashMap::default);
+        self.zones.entry(zone.to_owned()).or_default();
     }
 
     pub fn get(&self, zone: &str, key: &str) -> Option<String> {
@@ -63,20 +61,20 @@ impl KeyValStore {
     pub fn set(&self, zone: &str, key: String, val: String) {
         self.zones
             .entry(zone.to_owned())
-            .or_insert_with(DashMap::default)
+            .or_default()
             .insert(key, val);
     }
 
     pub fn remove(&self, zone: &str, key: &str) -> bool {
-        self.zones
-            .get(zone)
-            .and_then(|z| z.remove(key))
-            .is_some()
+        self.zones.get(zone).and_then(|z| z.remove(key)).is_some()
     }
 }
 
 /// Generate a 32-hex-char NGINX `$request_id` and W3C `traceparent` (`00-<trace>-<span >-01`).
-pub fn generate_trace_ids(incoming_request_id: Option<&str>, incoming_traceparent: Option<&str>) -> (String, String) {
+pub fn generate_trace_ids(
+    incoming_request_id: Option<&str>,
+    incoming_traceparent: Option<&str>,
+) -> (String, String) {
     let mut rng = rand::thread_rng();
     let mut trace_bytes = [0_u8; 16];
     let mut span_bytes = [0_u8; 8];
@@ -172,7 +170,9 @@ impl RequestContext {
             "ssl_cipher" => self.ssl_cipher.clone().unwrap_or_else(|| "-".into()),
             "time_iso8601" => Utc::now().to_rfc3339(),
             "time_local" => Utc::now().format("%d/%b/%Y:%H:%M:%S +0000").to_string(),
-            "servu_version" | "nginx_version" | "angie_version" => env!("CARGO_PKG_VERSION").to_owned(),
+            "servu_version" | "nginx_version" | "angie_version" => {
+                env!("CARGO_PKG_VERSION").to_owned()
+            }
             _ => {
                 if let Some(hdr) = name.strip_prefix("http_") {
                     let header_name = hdr.replace('_', "-");

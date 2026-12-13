@@ -92,8 +92,12 @@ pub struct PeerLease {
 impl Drop for PeerLease {
     fn drop(&mut self) {
         self.peer.active_conns.fetch_sub(1, Ordering::Relaxed);
-        self.cluster.cb_in_flight_conns.fetch_sub(1, Ordering::Relaxed);
-        self.cluster.cb_in_flight_reqs.fetch_sub(1, Ordering::Relaxed);
+        self.cluster
+            .cb_in_flight_conns
+            .fetch_sub(1, Ordering::Relaxed);
+        self.cluster
+            .cb_in_flight_reqs
+            .fetch_sub(1, Ordering::Relaxed);
         self.cluster.queue_notify.notify_one();
     }
 }
@@ -202,10 +206,7 @@ impl UpstreamCluster {
     }
 
     /// Acquire a healthy, non-saturated peer (respecting circuit breakers and optional surge queue).
-    pub async fn acquire_peer(
-        self: &Arc<Self>,
-        input: SelectionInput<'_>,
-    ) -> Result<PeerLease> {
+    pub async fn acquire_peer(self: &Arc<Self>, input: SelectionInput<'_>) -> Result<PeerLease> {
         // 1. Envoy Circuit Breaker admission checks
         let cur_conns = self.cb_in_flight_conns.load(Ordering::Relaxed);
         let cur_reqs = self.cb_in_flight_reqs.load(Ordering::Relaxed);
@@ -286,10 +287,10 @@ impl UpstreamCluster {
         // 1. Check Sticky Session affinity first (draining peers still serve pinned sticky clients!)
         if let Some(token) = input.sticky_token
             && !token.is_empty()
+            && let Some(peer) =
+                self.find_sticky_peer(&peers_guard, token, now_ms, input.excluded_peer_ids)
         {
-            if let Some(peer) = self.find_sticky_peer(&peers_guard, token, now_ms, input.excluded_peer_ids) {
-                return Some(self.finalize_lease(peer, false));
-            }
+            return Some(self.finalize_lease(peer, false));
         }
 
         // 2. Partition selectable primary peers vs backup peers
@@ -339,15 +340,15 @@ impl UpstreamCluster {
         {
             return peers
                 .iter()
-                .find(|p| p.id == peer_id && !excluded.contains(&p.id) && p.is_selectable(now_ms, true))
+                .find(|p| {
+                    p.id == peer_id && !excluded.contains(&p.id) && p.is_selectable(now_ms, true)
+                })
                 .cloned();
         }
         peers
             .iter()
             .find(|p| {
-                p.route_token == token
-                    && !excluded.contains(&p.id)
-                    && p.is_selectable(now_ms, true)
+                p.route_token == token && !excluded.contains(&p.id) && p.is_selectable(now_ms, true)
             })
             .cloned()
     }
@@ -422,7 +423,9 @@ impl UpstreamCluster {
         match &self.method {
             LoadBalanceMethod::RoundRobin => Some(Self::pick_smooth_wrr(candidates, now_ms)),
             LoadBalanceMethod::LeastConn => Some(Self::pick_least_conn(candidates, now_ms)),
-            LoadBalanceMethod::IpHash => Some(Self::pick_ip_hash(candidates, input.client_ip, now_ms)),
+            LoadBalanceMethod::IpHash => {
+                Some(Self::pick_ip_hash(candidates, input.client_ip, now_ms))
+            }
             LoadBalanceMethod::Hash { consistent, .. } => {
                 let key = input.hash_key.unwrap_or("");
                 if *consistent {
@@ -667,7 +670,8 @@ impl UpstreamCluster {
     ) {
         let now_ms = now_epoch_ms();
         peer.sent_bytes.fetch_add(sent_bytes, Ordering::Relaxed);
-        peer.received_bytes.fetch_add(received_bytes, Ordering::Relaxed);
+        peer.received_bytes
+            .fetch_add(received_bytes, Ordering::Relaxed);
 
         if let Some(code) = status {
             peer.observe_latency(latency.as_micros() as u64);
@@ -707,7 +711,9 @@ impl UpstreamCluster {
         if is_5xx && self.outlier_detection.consecutive_5xx > 0 {
             let c5 = peer.outlier_consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
             let cgw = if is_gateway_failure {
-                peer.outlier_consecutive_gw_fail.fetch_add(1, Ordering::Relaxed) + 1
+                peer.outlier_consecutive_gw_fail
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1
             } else {
                 0
             };
@@ -759,7 +765,9 @@ impl UpstreamCluster {
         let mult = peer.outlier_ejection_count.fetch_add(1, Ordering::Relaxed) + 1;
         let base_ms = self.outlier_detection.base_ejection_time.as_millis() as u64;
         let max_ms = self.outlier_detection.max_ejection_time.as_millis() as u64;
-        let eject_ms = base_ms.saturating_mul(u64::from(mult)).min(max_ms.max(base_ms));
+        let eject_ms = base_ms
+            .saturating_mul(u64::from(mult))
+            .min(max_ms.max(base_ms));
 
         peer.outlier_ejected_until_ms
             .store(now_ms + eject_ms, Ordering::Relaxed);
@@ -807,11 +815,13 @@ impl UpstreamCluster {
         }
         if let Some(ref ft) = patch.fail_timeout {
             let dur = parse_duration(ft)?;
-            peer.fail_timeout_ms.store(dur.as_millis() as u64, Ordering::Relaxed);
+            peer.fail_timeout_ms
+                .store(dur.as_millis() as u64, Ordering::Relaxed);
         }
         if let Some(ref ss) = patch.slow_start {
             let dur = parse_duration(ss)?;
-            peer.slow_start_ms.store(dur.as_millis() as u64, Ordering::Relaxed);
+            peer.slow_start_ms
+                .store(dur.as_millis() as u64, Ordering::Relaxed);
         }
         if let Some(b) = patch.backup {
             peer.backup.store(b, Ordering::Relaxed);

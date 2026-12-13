@@ -83,7 +83,7 @@ impl SniCertResolver {
             }
         }
 
-        wildcards.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        wildcards.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         Ok(Arc::new(Self {
             exact,
@@ -111,8 +111,12 @@ impl ResolvesServerCert for SniCertResolver {
 }
 
 fn load_certified_key_from_pem(cert_path: &Path, key_path: &Path) -> Result<CertifiedKey> {
-    let cert_file = File::open(cert_path)
-        .map_err(|e| ServuError::io(format!("opening ssl_certificate '{}'", cert_path.display()), e))?;
+    let cert_file = File::open(cert_path).map_err(|e| {
+        ServuError::io(
+            format!("opening ssl_certificate '{}'", cert_path.display()),
+            e,
+        )
+    })?;
     let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -149,9 +153,8 @@ fn generate_self_signed_certified_key(subject_alt_names: &[String]) -> Result<Ce
     let certified = rcgen::generate_simple_self_signed(subject_alt_names)
         .map_err(|e| ServuError::Tls(format!("rcgen self-signed cert failed: {e}")))?;
     let cert_der = CertificateDer::from(certified.cert);
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
-    ));
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     let signing_key = default_provider()
         .key_provider
         .load_private_key(key_der)
@@ -160,7 +163,10 @@ fn generate_self_signed_certified_key(subject_alt_names: &[String]) -> Result<Ce
 }
 
 /// Build `rustls::ServerConfig` for TCP HTTPS listeners (ALPN `h2`, `http/1.1`).
-pub fn build_tcp_tls_config(resolver: Arc<SniCertResolver>, enable_http2: bool) -> Arc<ServerConfig> {
+pub fn build_tcp_tls_config(
+    resolver: Arc<SniCertResolver>,
+    enable_http2: bool,
+) -> Arc<ServerConfig> {
     let provider = Arc::new(default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

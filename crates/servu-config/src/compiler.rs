@@ -33,11 +33,19 @@ pub fn compile_ast(ast: ExpandedAst) -> Result<ServuConfig> {
             Statement::Directive(d) => compile_top_directive(d, &mut cfg)?,
             Statement::Block(b) => match b.name.as_str() {
                 "events" => compile_events_block(b, &mut cfg.events)?,
-                "http" => compile_http_block(b, &mut cfg.http, &mut cfg.global, &mut cfg.custom_directives)?,
+                "http" => compile_http_block(
+                    b,
+                    &mut cfg.http,
+                    &mut cfg.global,
+                    &mut cfg.custom_directives,
+                )?,
                 "stream" => compile_stream_block(b, &mut cfg.stream, &cfg.http)?,
                 other => {
                     if cfg.global.strict_directives {
-                        return Err(dir_err(&b.span, format!("unknown top-level block '{other}'")));
+                        return Err(dir_err(
+                            &b.span,
+                            format!("unknown top-level block '{other}'"),
+                        ));
                     }
                     cfg.custom_directives
                         .entry(format!("block:{other}"))
@@ -64,7 +72,10 @@ fn parse_bool(span: &Span, val: &str) -> Result<bool> {
     match val.to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" | "enable" | "enabled" => Ok(true),
         "off" | "false" | "no" | "0" | "disable" | "disabled" => Ok(false),
-        _ => Err(dir_err(span, format!("expected boolean (on/off/true/false), got '{val}'"))),
+        _ => Err(dir_err(
+            span,
+            format!("expected boolean (on/off/true/false), got '{val}'"),
+        )),
     }
 }
 
@@ -758,11 +769,12 @@ fn compile_http_block(
                     "log_format" => {
                         expect_min_args(d, 2)?;
                         let name = d.args[0].clone();
-                        let (escape, start_idx) = if let Some(esc) = d.args[1].strip_prefix("escape=") {
-                            (esc.to_owned(), 2)
-                        } else {
-                            ("default".to_owned(), 1)
-                        };
+                        let (escape, start_idx) =
+                            if let Some(esc) = d.args[1].strip_prefix("escape=") {
+                                (esc.to_owned(), 2)
+                            } else {
+                                ("default".to_owned(), 1)
+                            };
                         let template = d.args[start_idx..].join("");
                         http.log_formats.insert(
                             name.clone(),
@@ -850,7 +862,10 @@ fn compile_http_block(
                             }
                         }
                         if zone_name.is_empty() {
-                            return Err(dir_err(&d.span, "limit_conn_zone requires zone=NAME:SIZE"));
+                            return Err(dir_err(
+                                &d.span,
+                                "limit_conn_zone requires zone=NAME:SIZE",
+                            ));
                         }
                         http.limit_conn_zones.insert(
                             zone_name.clone(),
@@ -966,7 +981,10 @@ fn compile_http_block(
                             }
                         }
                         if name.is_empty() {
-                            return Err(dir_err(&d.span, "proxy_cache_path requires keys_zone=NAME:SIZE"));
+                            return Err(dir_err(
+                                &d.span,
+                                "proxy_cache_path requires keys_zone=NAME:SIZE",
+                            ));
                         }
                         http.cache_paths.insert(
                             name.clone(),
@@ -982,7 +1000,10 @@ fn compile_http_block(
                     }
                     other => {
                         if global.strict_directives {
-                            return Err(dir_err(&d.span, format!("unknown http directive '{other}'")));
+                            return Err(dir_err(
+                                &d.span,
+                                format!("unknown http directive '{other}'"),
+                            ));
                         }
                         custom
                             .entry(format!("http:{other}"))
@@ -1076,11 +1097,20 @@ fn compile_map_block(b: &BlockNode) -> Result<MapConfig> {
 
 fn compile_geo_block(b: &BlockNode) -> Result<GeoConfig> {
     let (source_var, target_var) = if b.args.len() == 1 {
-        ("$remote_addr".to_owned(), b.args[0].trim_start_matches('$').to_owned())
+        (
+            "$remote_addr".to_owned(),
+            b.args[0].trim_start_matches('$').to_owned(),
+        )
     } else if b.args.len() >= 2 {
-        (b.args[0].clone(), b.args[1].trim_start_matches('$').to_owned())
+        (
+            b.args[0].clone(),
+            b.args[1].trim_start_matches('$').to_owned(),
+        )
     } else {
-        return Err(dir_err(&b.span, "geo block requires <$target> or <$source> <$target>"));
+        return Err(dir_err(
+            &b.span,
+            "geo block requires <$target> or <$source> <$target>",
+        ));
     };
 
     let mut default_value = None;
@@ -1100,7 +1130,10 @@ fn compile_geo_block(b: &BlockNode) -> Result<GeoConfig> {
                     } else if let Ok(ip) = cidr_or_ip.parse::<IpAddr>() {
                         IpNet::from(ip)
                     } else {
-                        return Err(dir_err(&d.span, format!("invalid IP/CIDR '{cidr_or_ip}' in geo")));
+                        return Err(dir_err(
+                            &d.span,
+                            format!("invalid IP/CIDR '{cidr_or_ip}' in geo"),
+                        ));
                     };
                     ranges.push((net, d.args[0].clone()));
                 }
@@ -1129,10 +1162,12 @@ fn compile_split_clients_block(b: &BlockNode) -> Result<SplitClientsConfig> {
             let pct = if d.name == "*" {
                 100.0
             } else {
-                d.name
-                    .trim_end_matches('%')
-                    .parse::<f64>()
-                    .map_err(|_| dir_err(&d.span, format!("invalid split_clients bucket '{}'", d.name)))?
+                d.name.trim_end_matches('%').parse::<f64>().map_err(|_| {
+                    dir_err(
+                        &d.span,
+                        format!("invalid split_clients bucket '{}'", d.name),
+                    )
+                })?
             };
             buckets.push((pct, d.args[0].clone()));
         }
@@ -1176,7 +1211,8 @@ fn compile_match_block(b: &BlockNode) -> Result<HealthMatchConfig> {
                     expect_min_args(d, 1)?;
                     let joined = d.args.join(" ");
                     if let Some((k, v)) = joined.split_once('=') {
-                        m.required_headers.push((k.trim().to_owned(), Some(v.trim().to_owned())));
+                        m.required_headers
+                            .push((k.trim().to_owned(), Some(v.trim().to_owned())));
                     } else {
                         m.required_headers.push((joined.trim().to_owned(), None));
                     }
@@ -1277,7 +1313,11 @@ fn compile_upstream_block(
                 }
                 "random" => {
                     let two = d.args.iter().any(|a| a == "two");
-                    let sub_strategy = if d.args.iter().any(|a| a == "peak_ewma" || a.starts_with("least_time")) {
+                    let sub_strategy = if d
+                        .args
+                        .iter()
+                        .any(|a| a == "peak_ewma" || a.starts_with("least_time"))
+                    {
                         RandomSubStrategy::PeakEwma
                     } else {
                         RandomSubStrategy::LeastConn
@@ -1389,9 +1429,9 @@ fn compile_upstream_block(
                 }
                 "circuit_breaker_max_pending_requests" => {
                     expect_min_args(d, 1)?;
-                    cfg.circuit_breaker.max_pending_requests = d.args[0]
-                        .parse()
-                        .map_err(|_| dir_err(&d.span, "invalid circuit_breaker_max_pending_requests"))?;
+                    cfg.circuit_breaker.max_pending_requests = d.args[0].parse().map_err(|_| {
+                        dir_err(&d.span, "invalid circuit_breaker_max_pending_requests")
+                    })?;
                 }
                 "circuit_breaker_max_requests" => {
                     expect_min_args(d, 1)?;
@@ -1414,9 +1454,10 @@ fn compile_upstream_block(
                 }
                 "outlier_consecutive_gateway_failure" => {
                     expect_min_args(d, 1)?;
-                    cfg.outlier_detection.consecutive_gateway_failure = d.args[0]
-                        .parse()
-                        .map_err(|_| dir_err(&d.span, "invalid outlier_consecutive_gateway_failure"))?;
+                    cfg.outlier_detection.consecutive_gateway_failure =
+                        d.args[0].parse().map_err(|_| {
+                            dir_err(&d.span, "invalid outlier_consecutive_gateway_failure")
+                        })?;
                 }
                 "outlier_interval" => {
                     expect_min_args(d, 1)?;
@@ -1651,7 +1692,8 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
         match stmt {
             Statement::Directive(d) => match d.name.as_str() {
                 "listen" => {
-                    srv.listens.push(parse_listen_directive(d, http.http2_enabled)?);
+                    srv.listens
+                        .push(parse_listen_directive(d, http.http2_enabled)?);
                 }
                 "server_name" => {
                     expect_min_args(d, 1)?;
@@ -1716,8 +1758,8 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
                 }
                 "allow" | "deny" => {
                     expect_min_args(d, 1)?;
-                    let target = AccessTarget::parse(&d.args[0])
-                        .map_err(|e| dir_err(&d.span, e))?;
+                    let target =
+                        AccessTarget::parse(&d.args[0]).map_err(|e| dir_err(&d.span, e))?;
                     srv.access_rules.push(AccessRule {
                         allow: d.name == "allow",
                         target,
@@ -1801,7 +1843,8 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
     }
 
     for loc_blk in location_blocks {
-        srv.locations.push(compile_location_block(loc_blk, &srv, http)?);
+        srv.locations
+            .push(compile_location_block(loc_blk, &srv, http)?);
     }
 
     if srv.locations.is_empty() {
@@ -1992,7 +2035,8 @@ fn compile_location_block(
                 }
                 "proxy_protocol" => {
                     expect_min_args(d, 1)?;
-                    loc.proxy_protocol_outbound = parse_outbound_proxy_protocol(&d.span, &d.args[0])?;
+                    loc.proxy_protocol_outbound =
+                        parse_outbound_proxy_protocol(&d.span, &d.args[0])?;
                 }
                 "proxy_cache" => {
                     expect_min_args(d, 1)?;
@@ -2028,7 +2072,8 @@ fn compile_location_block(
                 }
                 "proxy_cache_methods" => {
                     expect_min_args(d, 1)?;
-                    loc.proxy_cache_methods = d.args.iter().map(|s| s.to_ascii_uppercase()).collect();
+                    loc.proxy_cache_methods =
+                        d.args.iter().map(|s| s.to_ascii_uppercase()).collect();
                 }
                 "proxy_cache_use_stale" => {
                     expect_min_args(d, 1)?;
@@ -2144,8 +2189,8 @@ fn compile_location_block(
                         loc.access_rules.clear();
                         overwrote_access_rules = true;
                     }
-                    let target = AccessTarget::parse(&d.args[0])
-                        .map_err(|e| dir_err(&d.span, e))?;
+                    let target =
+                        AccessTarget::parse(&d.args[0]).map_err(|e| dir_err(&d.span, e))?;
                     loc.access_rules.push(AccessRule {
                         allow: d.name == "allow",
                         target,
@@ -2350,7 +2395,10 @@ fn parse_return_action(d: &DirectiveNode) -> Result<ReturnAction> {
         } else {
             None
         };
-        Ok(ReturnAction { status, body_or_url })
+        Ok(ReturnAction {
+            status,
+            body_or_url,
+        })
     } else {
         Ok(ReturnAction {
             status: 302,
@@ -2371,11 +2419,7 @@ fn parse_outbound_proxy_protocol(span: &Span, val: &str) -> Result<OutboundProxy
     }
 }
 
-fn compile_stream_block(
-    b: &BlockNode,
-    stream: &mut StreamConfig,
-    http: &HttpConfig,
-) -> Result<()> {
+fn compile_stream_block(b: &BlockNode, stream: &mut StreamConfig, http: &HttpConfig) -> Result<()> {
     for stmt in &b.body {
         if let Statement::Block(blk) = stmt {
             match blk.name.as_str() {
@@ -2394,7 +2438,9 @@ fn compile_stream_block(
                     }
                 }
                 "server" => {
-                    stream.servers.push(compile_stream_server_block(blk, &stream.sni_routes)?);
+                    stream
+                        .servers
+                        .push(compile_stream_server_block(blk, &stream.sni_routes)?);
                 }
                 _ => {}
             }
@@ -2454,7 +2500,8 @@ fn compile_stream_server_block(
                 }
                 "proxy_protocol" => {
                     expect_min_args(d, 1)?;
-                    srv.proxy_protocol_outbound = parse_outbound_proxy_protocol(&d.span, &d.args[0])?;
+                    srv.proxy_protocol_outbound =
+                        parse_outbound_proxy_protocol(&d.span, &d.args[0])?;
                 }
                 "proxy_responses" => {
                     expect_min_args(d, 1)?;
@@ -2466,8 +2513,8 @@ fn compile_stream_server_block(
                 }
                 "allow" | "deny" => {
                     expect_min_args(d, 1)?;
-                    let target = AccessTarget::parse(&d.args[0])
-                        .map_err(|e| dir_err(&d.span, e))?;
+                    let target =
+                        AccessTarget::parse(&d.args[0]).map_err(|e| dir_err(&d.span, e))?;
                     srv.access_rules.push(AccessRule {
                         allow: d.name == "allow",
                         target,
@@ -2482,10 +2529,16 @@ fn compile_stream_server_block(
     }
 
     if srv.listens.is_empty() {
-        return Err(dir_err(&b.span, "stream server block requires at least one 'listen' directive"));
+        return Err(dir_err(
+            &b.span,
+            "stream server block requires at least one 'listen' directive",
+        ));
     }
     if srv.proxy_pass.is_empty() {
-        return Err(dir_err(&b.span, "stream server block requires a 'proxy_pass' directive"));
+        return Err(dir_err(
+            &b.span,
+            "stream server block requires a 'proxy_pass' directive",
+        ));
     }
 
     Ok(srv)
@@ -2506,9 +2559,7 @@ fn validate_config(cfg: &ServuConfig) -> Result<()> {
         for name in &srv.server_names {
             if let Some(pat) = name.strip_prefix('~') {
                 Regex::new(pat).map_err(|e| {
-                    ServuError::ConfigValidation(format!(
-                        "invalid server_name regex '{name}': {e}"
-                    ))
+                    ServuError::ConfigValidation(format!("invalid server_name regex '{name}': {e}"))
                 })?;
             }
         }

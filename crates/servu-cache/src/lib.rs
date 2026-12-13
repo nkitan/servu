@@ -375,7 +375,9 @@ pub fn resolve_cache_ttl(
         }
         for directive in low.split(',') {
             let d = directive.trim();
-            if let Some(sec_str) = d.strip_prefix("s-maxage=").or_else(|| d.strip_prefix("max-age="))
+            if let Some(sec_str) = d
+                .strip_prefix("s-maxage=")
+                .or_else(|| d.strip_prefix("max-age="))
                 && let Ok(secs) = sec_str.parse::<u64>()
             {
                 return if secs > 0 {

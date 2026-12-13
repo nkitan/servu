@@ -80,10 +80,7 @@ pub struct UpstreamPeer {
 impl UpstreamPeer {
     pub fn from_config(id: u64, cfg: &UpstreamServerConfig, mandatory_active_hc: bool) -> Self {
         let now = now_epoch_ms();
-        let route_token = cfg
-            .route
-            .clone()
-            .unwrap_or_else(|| format!("srv-{id:04x}"));
+        let route_token = cfg.route.clone().unwrap_or_else(|| format!("srv-{id:04x}"));
         Self {
             id,
             address: cfg.address.clone(),
@@ -178,10 +175,7 @@ impl UpstreamPeer {
             return false;
         }
         let max_c = self.max_conns.load(Ordering::Relaxed) as u64;
-        if max_c > 0 && self.active_conns.load(Ordering::Relaxed) >= max_c {
-            return false;
-        }
-        true
+        !(max_c > 0 && self.active_conns.load(Ordering::Relaxed) >= max_c)
     }
 
     /// Effective weight factoring in NGINX+/HAProxy `slow_start` linear warm-up ramp.
