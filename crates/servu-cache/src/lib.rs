@@ -18,6 +18,18 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 #[inline]
+fn saturating_sub_atomic(atom: &std::sync::atomic::AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match atom.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -242,9 +254,7 @@ impl CacheZone {
         let serialized = serde_json::to_vec(&entry).ok();
 
         if let Some(prev) = self.entries.insert(key, Arc::new(entry)) {
-            self.stats
-                .size_bytes
-                .fetch_sub(prev.approx_bytes(), Ordering::Relaxed);
+            saturating_sub_atomic(&self.stats.size_bytes, prev.approx_bytes());
         }
         self.stats
             .size_bytes
@@ -302,9 +312,7 @@ impl CacheZone {
         let disk = self.disk_path(key);
         let _ = fs::remove_file(disk);
         if let Some((_, removed)) = self.entries.remove(key) {
-            self.stats
-                .size_bytes
-                .fetch_sub(removed.approx_bytes(), Ordering::Relaxed);
+            saturating_sub_atomic(&self.stats.size_bytes, removed.approx_bytes());
             true
         } else {
             false

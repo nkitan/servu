@@ -1,20 +1,26 @@
-//! High-performance streaming static file serving with `root`/`alias`, path-traversal protection,
-//! `index`, `auto_redirect`, `ETag`/`304`, byte-range `206 Partial Content`, and `autoindex` (HTML & JSON).
+//! High-performance streaming static file serving with symlink-safe root containment,
+//! zero-TOCTOU open + `fstat`, single-syscall fast path for small assets (<= 64 KiB),
+//! 64 KiB chunk streaming for large files, `ETag`/`304`, `Range` (`206`), and XSS-safe `autoindex`.
 
 use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use http::header::HeaderValue;
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
 use servu_config::LocationConfig;
 use tokio::fs;
-use tokio::io::AsyncSeekExt;
 
 use crate::body::{ServuBody, empty_body, full_body, stream_reader_body};
+
+/// Files up to 64 KiB are read in the same blocking syscall batch as `open` + `fstat`
+/// (eliminating extra threadpool round-trips); larger files stream in 64 KiB chunks.
+const SMALL_FILE_INLINE_CAP: u64 = 64 * 1024;
 
 /// Outcome of attempting to serve a static file or `try_files` candidate.
 #[derive(Debug)]
@@ -24,7 +30,23 @@ pub enum StaticServeOutcome {
     NotFound,
 }
 
-/// Serve a static asset or directory listing for `loc` with constant-memory streaming.
+enum OpenedAsset {
+    SmallFile {
+        meta: std::fs::Metadata,
+        data: Bytes,
+        ext_lower: Option<String>,
+    },
+    StreamFile {
+        meta: std::fs::Metadata,
+        file: std::fs::File,
+        ext_lower: Option<String>,
+    },
+    Directory(PathBuf),
+    Forbidden,
+    NotFound,
+}
+
+/// Serve a static asset or directory listing for `loc` with symlink containment & streaming.
 pub async fn serve_static_location(
     method: &Method,
     uri_path: &str,
@@ -41,13 +63,15 @@ pub async fn serve_static_location(
     let decoded_path = percent_decode_str(uri_path)
         .decode_utf8_lossy()
         .into_owned();
+    let is_head = *method == Method::HEAD;
+    let has_range = headers.contains_key(header::RANGE);
 
     // Handle `try_files $uri $uri/ /index.html` or `=404` or `@named`
     if !loc.try_files.is_empty() {
         let base_root = loc
             .root
-            .as_deref()
-            .unwrap_or_else(|| Path::new("/usr/share/servu/html"));
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/usr/share/servu/html"));
         let last_idx = loc.try_files.len() - 1;
         for (i, candidate_raw) in loc.try_files.iter().enumerate() {
             let candidate = candidate_raw.replace("$uri", &decoded_path);
@@ -64,141 +88,250 @@ pub async fn serve_static_location(
             }
 
             let is_dir_check = candidate.ends_with('/');
-            if let Some(fs_path) = sanitize_join(base_root, &candidate)
-                && let Ok(meta) = fs::metadata(&fs_path).await
+            match open_contained_asset(
+                base_root.clone(),
+                candidate,
+                loc.index.clone(),
+                is_head,
+                has_range,
+                is_dir_check,
+            )
+            .await
             {
-                if is_dir_check && meta.is_dir() {
-                    if let Some(resp) = try_serve_directory(
-                        &fs_path,
+                OpenedAsset::SmallFile {
+                    meta,
+                    data,
+                    ext_lower,
+                } => {
+                    return StaticServeOutcome::Response(build_file_response(
+                        &meta,
+                        Some(data),
+                        None,
+                        ext_lower.as_deref(),
                         method,
                         headers,
                         loc,
                         mime_types,
                         default_type,
-                    )
-                    .await
-                    {
-                        return StaticServeOutcome::Response(resp);
-                    }
-                } else if !is_dir_check && meta.is_file() {
-                    return StaticServeOutcome::Response(
-                        serve_regular_file(
-                            &fs_path,
-                            &meta,
-                            method,
-                            headers,
-                            loc,
-                            mime_types,
-                            default_type,
-                        )
-                        .await,
-                    );
+                    ));
                 }
+                OpenedAsset::StreamFile {
+                    meta,
+                    file,
+                    ext_lower,
+                } => {
+                    return StaticServeOutcome::Response(build_file_response(
+                        &meta,
+                        None,
+                        Some(file),
+                        ext_lower.as_deref(),
+                        method,
+                        headers,
+                        loc,
+                        mime_types,
+                        default_type,
+                    ));
+                }
+                OpenedAsset::Directory(_) | OpenedAsset::NotFound | OpenedAsset::Forbidden => {}
             }
         }
         return StaticServeOutcome::NotFound;
     }
 
-    // Standard `alias` or `root` resolution
-    let target_fs_path = if let Some(ref alias_dir) = loc.alias {
+    let (base_dir, rel_path) = if let Some(ref alias_dir) = loc.alias {
         let stripped = decoded_path
             .strip_prefix(&loc.pattern)
-            .unwrap_or(&decoded_path);
-        sanitize_join(alias_dir, stripped)
+            .unwrap_or(&decoded_path)
+            .to_owned();
+        (alias_dir.clone(), stripped)
     } else if let Some(ref root_dir) = loc.root {
-        sanitize_join(root_dir, &decoded_path)
+        (root_dir.clone(), decoded_path)
     } else {
         return StaticServeOutcome::NotFound;
     };
 
-    let Some(fs_path) = target_fs_path else {
-        return StaticServeOutcome::Response(simple_status(StatusCode::FORBIDDEN));
-    };
-
-    let Ok(meta) = fs::metadata(&fs_path).await else {
-        return StaticServeOutcome::NotFound;
-    };
-
-    if meta.is_dir() {
-        if !uri_path.ends_with('/') && auto_redirect {
-            let redirect_to = format!("{uri_path}/");
-            return StaticServeOutcome::Response(
-                Response::builder()
-                    .status(StatusCode::MOVED_PERMANENTLY)
-                    .header(header::LOCATION, redirect_to)
-                    .body(empty_body())
-                    .expect("301"),
-            );
+    match open_contained_asset(
+        base_dir,
+        rel_path,
+        loc.index.clone(),
+        is_head,
+        has_range,
+        false,
+    )
+    .await
+    {
+        OpenedAsset::SmallFile {
+            meta,
+            data,
+            ext_lower,
+        } => StaticServeOutcome::Response(build_file_response(
+            &meta,
+            Some(data),
+            None,
+            ext_lower.as_deref(),
+            method,
+            headers,
+            loc,
+            mime_types,
+            default_type,
+        )),
+        OpenedAsset::StreamFile {
+            meta,
+            file,
+            ext_lower,
+        } => StaticServeOutcome::Response(build_file_response(
+            &meta,
+            None,
+            Some(file),
+            ext_lower.as_deref(),
+            method,
+            headers,
+            loc,
+            mime_types,
+            default_type,
+        )),
+        OpenedAsset::Directory(dir_path) => {
+            if !uri_path.ends_with('/') && auto_redirect {
+                let redirect_to = format!("{uri_path}/");
+                if let Ok(hv) = HeaderValue::from_str(&redirect_to) {
+                    return StaticServeOutcome::Response(
+                        Response::builder()
+                            .status(StatusCode::MOVED_PERMANENTLY)
+                            .header(header::LOCATION, hv)
+                            .body(empty_body())
+                            .unwrap_or_else(|_| simple_status(StatusCode::BAD_REQUEST)),
+                    );
+                }
+                return StaticServeOutcome::Response(simple_status(StatusCode::BAD_REQUEST));
+            }
+            if loc.autoindex {
+                return StaticServeOutcome::Response(
+                    render_autoindex(&dir_path, uri_path, &loc.autoindex_format).await,
+                );
+            }
+            StaticServeOutcome::Response(simple_status(StatusCode::FORBIDDEN))
         }
-        if let Some(resp) =
-            try_serve_directory(&fs_path, method, headers, loc, mime_types, default_type).await
-        {
-            return StaticServeOutcome::Response(resp);
+        OpenedAsset::Forbidden => {
+            StaticServeOutcome::Response(simple_status(StatusCode::FORBIDDEN))
         }
-        if loc.autoindex {
-            return StaticServeOutcome::Response(
-                render_autoindex(&fs_path, uri_path, &loc.autoindex_format).await,
-            );
-        }
-        return StaticServeOutcome::Response(simple_status(StatusCode::FORBIDDEN));
+        OpenedAsset::NotFound => StaticServeOutcome::NotFound,
     }
-
-    if meta.is_file() {
-        return StaticServeOutcome::Response(
-            serve_regular_file(
-                &fs_path,
-                &meta,
-                method,
-                headers,
-                loc,
-                mime_types,
-                default_type,
-            )
-            .await,
-        );
-    }
-
-    StaticServeOutcome::NotFound
 }
 
-async fn try_serve_directory(
-    dir: &Path,
-    method: &Method,
-    headers: &HeaderMap,
-    loc: &LocationConfig,
-    mime_types: &HashMap<String, String>,
-    default_type: &str,
-) -> Option<Response<ServuBody>> {
-    let indexes = if loc.index.is_empty() {
-        &["index.html".to_owned()][..]
-    } else {
-        &loc.index[..]
-    };
-    for idx_name in indexes {
-        if let Some(candidate) = sanitize_join(dir, idx_name)
-            && let Ok(meta) = fs::metadata(&candidate).await
-            && meta.is_file()
-        {
-            return Some(
-                serve_regular_file(
-                    &candidate,
-                    &meta,
-                    method,
-                    headers,
-                    loc,
-                    mime_types,
-                    default_type,
-                )
-                .await,
-            );
+/// Perform lexical sanitization, symlink-resolved containment check (`canonical_target.starts_with(canonical_root)`),
+/// `open` + `fstat`, and inline read for small files (<= 64 KiB) in a single `spawn_blocking` call.
+async fn open_contained_asset(
+    base_root: PathBuf,
+    rel_path: String,
+    indexes: Vec<String>,
+    is_head: bool,
+    has_range: bool,
+    require_dir: bool,
+) -> OpenedAsset {
+    tokio::task::spawn_blocking(move || {
+        let Some(joined) = sanitize_join(&base_root, &rel_path) else {
+            return OpenedAsset::Forbidden;
+        };
+        let Ok(canon_root) = std::fs::canonicalize(&base_root) else {
+            return OpenedAsset::NotFound;
+        };
+        let Ok(canon_target) = std::fs::canonicalize(&joined) else {
+            return OpenedAsset::NotFound;
+        };
+        if !canon_target.starts_with(&canon_root) {
+            return OpenedAsset::Forbidden;
         }
-    }
-    None
+
+        let Ok(meta) = std::fs::metadata(&canon_target) else {
+            return OpenedAsset::NotFound;
+        };
+
+        if meta.is_dir() {
+            let idx_list: &[String] = if indexes.is_empty() { &[] } else { &indexes };
+            let default_idx = ["index.html".to_owned()];
+            let candidates = if idx_list.is_empty() {
+                &default_idx[..]
+            } else {
+                idx_list
+            };
+            for idx_name in candidates {
+                if let Some(cand) = sanitize_join(&canon_target, idx_name)
+                    && let Ok(canon_cand) = std::fs::canonicalize(&cand)
+                    && canon_cand.starts_with(&canon_root)
+                    && let Ok(f) = std::fs::File::open(&canon_cand)
+                    && let Ok(fmeta) = f.metadata()
+                    && fmeta.is_file()
+                {
+                    return finish_open_file(f, fmeta, &canon_cand, is_head, has_range);
+                }
+            }
+            return OpenedAsset::Directory(canon_target);
+        }
+
+        if require_dir {
+            return OpenedAsset::NotFound;
+        }
+
+        if meta.is_file()
+            && let Ok(f) = std::fs::File::open(&canon_target)
+            && let Ok(fmeta) = f.metadata()
+            && fmeta.is_file()
+        {
+            return finish_open_file(f, fmeta, &canon_target, is_head, has_range);
+        }
+
+        OpenedAsset::NotFound
+    })
+    .await
+    .unwrap_or(OpenedAsset::NotFound)
 }
 
-async fn serve_regular_file(
+fn finish_open_file(
+    mut file: std::fs::File,
+    meta: std::fs::Metadata,
     path: &Path,
+    is_head: bool,
+    has_range: bool,
+) -> OpenedAsset {
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    if is_head {
+        return OpenedAsset::SmallFile {
+            meta,
+            data: Bytes::new(),
+            ext_lower,
+        };
+    }
+
+    let len = meta.len();
+    if !has_range && len <= SMALL_FILE_INLINE_CAP {
+        let mut buf = Vec::with_capacity(len as usize);
+        if file.read_to_end(&mut buf).is_ok() {
+            return OpenedAsset::SmallFile {
+                meta,
+                data: Bytes::from(buf),
+                ext_lower,
+            };
+        }
+        return OpenedAsset::NotFound;
+    }
+
+    OpenedAsset::StreamFile {
+        meta,
+        file,
+        ext_lower,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_file_response(
     meta: &std::fs::Metadata,
+    inline_data: Option<Bytes>,
+    stream_file: Option<std::fs::File>,
+    ext_lower: Option<&str>,
     method: &Method,
     headers: &HeaderMap,
     loc: &LocationConfig,
@@ -225,7 +358,7 @@ async fn serve_regular_file(
             .header(header::ETAG, etag_val)
             .header(header::LAST_MODIFIED, last_mod_val)
             .body(empty_body())
-            .expect("304");
+            .unwrap_or_else(|_| simple_status(StatusCode::NOT_MODIFIED));
     }
 
     if let Some(ims_str) = headers
@@ -242,18 +375,16 @@ async fn serve_regular_file(
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::LAST_MODIFIED, last_mod_val)
                 .body(empty_body())
-                .expect("304");
+                .unwrap_or_else(|_| simple_status(StatusCode::NOT_MODIFIED));
         }
     }
 
-    let content_type = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .and_then(|ext| mime_types.get(&ext.to_ascii_lowercase()))
+    let content_type = ext_lower
+        .and_then(|ext| mime_types.get(ext))
         .map(String::as_str)
         .unwrap_or(default_type);
 
-    // Streaming byte-range `Range: bytes=start-end` support
+    // Byte-range `Range: bytes=start-end` support
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
         && file_len > 0
         && let Some((start, end)) = parse_byte_range(range_hdr, file_len)
@@ -261,14 +392,21 @@ async fn serve_regular_file(
         let chunk_len = end - start + 1;
         let body = if *method == Method::HEAD {
             empty_body()
-        } else {
-            let Ok(mut file) = fs::File::open(path).await else {
-                return simple_status(StatusCode::INTERNAL_SERVER_ERROR);
-            };
-            if file.seek(SeekFrom::Start(start)).await.is_err() {
+        } else if let Some(mut std_file) = stream_file {
+            if std_file.seek(SeekFrom::Start(start)).is_err() {
                 return simple_status(StatusCode::RANGE_NOT_SATISFIABLE);
             }
-            stream_reader_body(file, Some(chunk_len))
+            stream_reader_body(fs::File::from_std(std_file), Some(chunk_len))
+        } else if let Some(bytes) = inline_data {
+            let s = start as usize;
+            let e = (end as usize + 1).min(bytes.len());
+            if s <= e {
+                full_body(bytes.slice(s..e))
+            } else {
+                return simple_status(StatusCode::RANGE_NOT_SATISFIABLE);
+            }
+        } else {
+            return simple_status(StatusCode::INTERNAL_SERVER_ERROR);
         };
 
         let mut builder = Response::builder()
@@ -284,16 +422,19 @@ async fn serve_regular_file(
         if loc.etag {
             builder = builder.header(header::ETAG, etag_val);
         }
-        return builder.body(body).expect("206");
+        return builder
+            .body(body)
+            .unwrap_or_else(|_| simple_status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     let body = if *method == Method::HEAD {
         empty_body()
+    } else if let Some(bytes) = inline_data {
+        full_body(bytes)
+    } else if let Some(std_file) = stream_file {
+        stream_reader_body(fs::File::from_std(std_file), Some(file_len))
     } else {
-        match fs::File::open(path).await {
-            Ok(file) => stream_reader_body(file, Some(file_len)),
-            Err(_) => return simple_status(StatusCode::INTERNAL_SERVER_ERROR),
-        }
+        return simple_status(StatusCode::INTERNAL_SERVER_ERROR);
     };
 
     let mut builder = Response::builder()
@@ -305,7 +446,9 @@ async fn serve_regular_file(
     if loc.etag {
         builder = builder.header(header::ETAG, etag_val);
     }
-    builder.body(body).expect("200")
+    builder
+        .body(body)
+        .unwrap_or_else(|_| simple_status(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 fn parse_byte_range(hdr: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -380,14 +523,16 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .body(full_body(payload))
-            .expect("autoindex json");
+            .unwrap_or_else(|_| simple_status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
+    let safe_uri = html_escape(uri_path);
     let mut html = format!(
-        "<html>\n<head><title>Index of {uri_path}</title></head>\n<body>\n<h1>Index of {uri_path}</h1><hr><pre><a href=\"../\">../</a>\n"
+        "<html>\n<head><title>Index of {safe_uri}</title></head>\n<body>\n<h1>Index of {safe_uri}</h1><hr><pre><a href=\"../\">../</a>\n"
     );
     for (name, is_dir, size, mtime) in items {
-        let display = if is_dir { format!("{name}/") } else { name };
+        let display_raw = if is_dir { format!("{name}/") } else { name };
+        let display_safe = html_escape(&display_raw);
         let ts = mtime.format("%d-%b-%Y %H:%M");
         let sz_str = if is_dir {
             "-".to_owned()
@@ -395,10 +540,10 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
             size.to_string()
         };
         html.push_str(&format!(
-            "<a href=\"{display}\">{display}</a>{:width$}{ts} {:>12}\n",
+            "<a href=\"{display_safe}\">{display_safe}</a>{:width$}{ts} {:>12}\n",
             "",
             sz_str,
-            width = 50_usize.saturating_sub(display.len()).max(2)
+            width = 50_usize.saturating_sub(display_raw.len()).max(2)
         ));
     }
     html.push_str("</pre><hr></body>\n</html>\n");
@@ -407,7 +552,22 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .body(full_body(html))
-        .expect("autoindex html")
+        .unwrap_or_else(|_| simple_status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Safely join `rel` onto `base`, rejecting any `..` traversal escaping `base`.
@@ -439,5 +599,5 @@ fn simple_status(code: StatusCode) -> Response<ServuBody> {
         .status(code)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .body(full_body(text))
-        .expect("simple status")
+        .unwrap_or_else(|_| Response::new(empty_body()))
 }

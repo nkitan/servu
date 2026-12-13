@@ -156,7 +156,12 @@ impl ProxyRuntimeState {
         };
         if let Some(file_arc) = handle_opt {
             let mut f = file_arc.lock();
-            let _ = f.write_all(line.as_bytes());
+            if line.contains(['\r', '\n']) {
+                let clean = line.replace(['\r', '\n'], " ");
+                let _ = f.write_all(clean.as_bytes());
+            } else {
+                let _ = f.write_all(line.as_bytes());
+            }
             let _ = f.write_all(b"\n");
         }
     }
@@ -268,13 +273,20 @@ pub async fn process_http_request(
         return build_error_page(StatusCode::NOT_FOUND, &state.config.http.server_tokens);
     };
 
-    let incoming_req_id = if state.config.http.preserve_external_request_id {
-        headers.get("x-request-id").and_then(|v| v.to_str().ok())
+    let need_trace = state.config.http.generate_request_id
+        || state.config.http.tracing_propagate_w3c
+        || state.config.http.tracing_propagate_b3;
+    let (request_id, traceparent) = if need_trace {
+        let incoming_req_id = if state.config.http.preserve_external_request_id {
+            headers.get("x-request-id").and_then(|v| v.to_str().ok())
+        } else {
+            None
+        };
+        let incoming_tp = headers.get("traceparent").and_then(|v| v.to_str().ok());
+        generate_trace_ids(incoming_req_id, incoming_tp)
     } else {
-        None
+        (String::new(), String::new())
     };
-    let incoming_tp = headers.get("traceparent").and_then(|v| v.to_str().ok());
-    let (request_id, traceparent) = generate_trace_ids(incoming_req_id, incoming_tp);
 
     let server_name = vhost
         .config
@@ -299,9 +311,9 @@ pub async fn process_http_request(
         scheme: if meta.is_tls { "https" } else { "http" },
         server_name: server_name.clone(),
         method: method.clone(),
-        uri: uri.clone(),
+        uri,
         version,
-        headers: headers.clone(),
+        headers,
         ssl_protocol: meta.ssl_protocol,
         ssl_cipher: None,
         status: 200,
@@ -352,11 +364,7 @@ pub async fn process_http_request(
         && let Some(err_target) = vhost.config.error_pages.get(&status_u16)
     {
         if err_target.starts_with("http://") || err_target.starts_with("https://") {
-            response = Response::builder()
-                .status(StatusCode::FOUND)
-                .header(header::LOCATION, err_target.as_str())
-                .body(empty_body())
-                .expect("302 error_page");
+            response = redirect_response(StatusCode::FOUND, err_target);
         } else if let Some(named_loc) = vhost
             .match_named_location(err_target)
             .or_else(|| vhost.match_location(err_target, true))
@@ -382,7 +390,7 @@ pub async fn process_http_request(
     finalize_common_headers(&state, &ctx, meta.advertise_h3_port, &mut response);
 
     // Optional pure-Rust Gzip compression (only buffers small eligible text/JSON responses!)
-    response = maybe_gzip_compress(&state, &headers, &method, response).await;
+    response = maybe_gzip_compress(&state, &ctx.headers, &method, response).await;
 
     let final_status = response.status().as_u16();
     let sent_bytes = response
@@ -592,7 +600,9 @@ fn execute_location<'a>(
             if let Some(max_age) = cfg.cors_max_age {
                 resp = resp.header(header::ACCESS_CONTROL_MAX_AGE, max_age.to_string());
             }
-            return resp.body(empty_body()).expect("cors options");
+            return resp.body(empty_body()).unwrap_or_else(|_| {
+                build_error_page(StatusCode::BAD_REQUEST, &state.config.http.server_tokens)
+            });
         }
 
         // 3. IP/CIDR Access Control
@@ -639,11 +649,17 @@ fn execute_location<'a>(
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
             if !verify_basic_auth(auth_hdr, user_file) {
+                let safe_realm = realm.replace(['"', '\r', '\n'], "");
                 return Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
-                    .header(header::WWW_AUTHENTICATE, format!("Basic realm=\"{realm}\""))
+                    .header(
+                        header::WWW_AUTHENTICATE,
+                        format!("Basic realm=\"{safe_realm}\""),
+                    )
                     .body(full_body("401 Authorization Required\n"))
-                    .expect("401 basic");
+                    .unwrap_or_else(|_| {
+                        build_error_page(StatusCode::UNAUTHORIZED, &state.config.http.server_tokens)
+                    });
             }
         }
 
@@ -677,14 +693,20 @@ fn execute_location<'a>(
                     }
                 }
                 None => {
+                    let safe_realm = realm.replace(['"', '\r', '\n'], "");
                     return Response::builder()
                         .status(StatusCode::UNAUTHORIZED)
                         .header(
                             header::WWW_AUTHENTICATE,
-                            format!("Bearer realm=\"{realm}\""),
+                            format!("Bearer realm=\"{safe_realm}\""),
                         )
                         .body(full_body("401 Unauthorized (Invalid JWT)\n"))
-                        .expect("401 jwt");
+                        .unwrap_or_else(|_| {
+                            build_error_page(
+                                StatusCode::UNAUTHORIZED,
+                                &state.config.http.server_tokens,
+                            )
+                        });
                 }
             }
         }
@@ -1184,13 +1206,15 @@ async fn execute_reverse_proxy(
             } else {
                 StatusCode::NOT_FOUND
             };
+            let payload = serde_json::json!({
+                "purged": purged,
+                "key": cache_key,
+            });
             return Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(full_body(format!(
-                    "{{\"purged\":{purged},\"key\":\"{cache_key}\"}}\n"
-                )))
-                .expect("purge response");
+                .body(full_body(format!("{payload}\n")))
+                .unwrap_or_else(|_| build_error_page(status, &state.config.http.server_tokens));
         }
 
         let bypass = loc.proxy_cache_bypass_vars.iter().any(|v| {
@@ -2266,11 +2290,14 @@ fn render_return_action(
 }
 
 fn redirect_response(status: StatusCode, location_url: &str) -> Response<ServuBody> {
+    let Ok(hv) = HeaderValue::from_str(location_url) else {
+        return build_error_page(StatusCode::BAD_REQUEST, &ServerTokens::Off);
+    };
     Response::builder()
         .status(status)
-        .header(header::LOCATION, location_url)
+        .header(header::LOCATION, hv)
         .body(empty_body())
-        .expect("redirect")
+        .unwrap_or_else(|_| build_error_page(StatusCode::BAD_REQUEST, &ServerTokens::Off))
 }
 
 fn apply_location_headers(
