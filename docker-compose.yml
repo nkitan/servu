@@ -1,0 +1,49 @@
+services:
+  servu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: servu:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080/tcp"
+      - "8443:8443/tcp"
+      - "8443:8443/udp"
+    depends_on:
+      - backend-a
+      - backend-b
+    volumes:
+      - ./docker/sites-available/compose-example.conf:/etc/servu/sites-enabled/default:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run/servu:uid=101,gid=101,mode=0755
+      - /var/cache/servu:uid=101,gid=101,mode=0755
+      - /var/log/servu:uid=101,gid=101,mode=0755
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+  backend-a:
+    image: hashicorp/http-echo:1.0
+    restart: unless-stopped
+    command: ["-listen=:5678", "-text=hello from backend-a"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  backend-b:
+    image: hashicorp/http-echo:1.0
+    restart: unless-stopped
+    command: ["-listen=:5678", "-text=hello from backend-b"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
