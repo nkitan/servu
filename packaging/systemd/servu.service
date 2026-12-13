@@ -1,0 +1,18 @@
+[Unit]
+Description=Servu high performance web server and reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/servu -t -q
+ExecStart=/usr/sbin/servu
+ExecReload=/usr/sbin/servu -s reload
+ExecStop=/usr/sbin/servu -s quit
+PIDFile=/run/servu.pid
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

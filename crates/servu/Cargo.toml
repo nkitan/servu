@@ -1,0 +1,43 @@
+[package]
+name = "servu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "servu"
+
+[[bin]]
+name = "servu"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+servu-core.workspace = true
+servu-config.workspace = true
+servu-upstream.workspace = true
+servu-cache.workspace = true
+servu-security.workspace = true
+servu-proxy.workspace = true
+servu-stream.workspace = true
+servu-api.workspace = true
+anyhow.workspace = true
+arc-swap.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+nix.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true

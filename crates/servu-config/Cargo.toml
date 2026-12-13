@@ -1,0 +1,18 @@
+[package]
+name = "servu-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+servu-core.workspace = true
+glob.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
