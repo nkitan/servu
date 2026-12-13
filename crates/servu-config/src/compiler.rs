@@ -1663,6 +1663,9 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
         ssl_verify_client: "off".into(),
         ssl_protocols: http.ssl_protocols.clone(),
         ssl_ciphers: None,
+        ssl_stapling: None,
+        ssl_stapling_file: None,
+        ssl_stapling_responder: None,
         root: None,
         index: vec!["index.html".into(), "index.htm".into()],
         error_pages: HashMap::new(),
@@ -1730,6 +1733,18 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
                 "ssl_ciphers" => {
                     expect_min_args(d, 1)?;
                     srv.ssl_ciphers = Some(d.args[0].clone());
+                }
+                "ssl_stapling" => {
+                    expect_min_args(d, 1)?;
+                    srv.ssl_stapling = Some(parse_bool(&d.span, &d.args[0])?);
+                }
+                "ssl_stapling_file" => {
+                    expect_min_args(d, 1)?;
+                    srv.ssl_stapling_file = Some(PathBuf::from(&d.args[0]));
+                }
+                "ssl_stapling_responder" => {
+                    expect_min_args(d, 1)?;
+                    srv.ssl_stapling_responder = Some(d.args[0].clone());
                 }
                 "root" => {
                     expect_min_args(d, 1)?;
@@ -1973,6 +1988,54 @@ fn compile_location_block(
                 "grpc_pass" => {
                     expect_min_args(d, 1)?;
                     loc.grpc_pass = Some(d.args[0].clone());
+                }
+                "fastcgi_pass" => {
+                    expect_min_args(d, 1)?;
+                    loc.fastcgi_pass = Some(d.args[0].clone());
+                }
+                "fastcgi_index" => {
+                    expect_min_args(d, 1)?;
+                    loc.fastcgi_index = Some(d.args[0].clone());
+                }
+                "fastcgi_param" => {
+                    expect_min_args(d, 2)?;
+                    loc.fastcgi_params
+                        .push((d.args[0].clone(), d.args[1].clone()));
+                }
+                "fastcgi_keep_conn" => {
+                    expect_min_args(d, 1)?;
+                    loc.fastcgi_keep_conn = parse_bool(&d.span, &d.args[0])?;
+                }
+                "sub_filter" => {
+                    expect_min_args(d, 2)?;
+                    loc.sub_filters.push((d.args[0].clone(), d.args[1].clone()));
+                }
+                "sub_filter_once" => {
+                    expect_min_args(d, 1)?;
+                    loc.sub_filter_once = parse_bool(&d.span, &d.args[0])?;
+                }
+                "sub_filter_types" => {
+                    expect_min_args(d, 1)?;
+                    loc.sub_filter_types = d.args.clone();
+                }
+                "sub_filter_last_modified" => {
+                    expect_min_args(d, 1)?;
+                    loc.sub_filter_last_modified = parse_bool(&d.span, &d.args[0])?;
+                }
+                "auth_request" => {
+                    expect_min_args(d, 1)?;
+                    if d.args[0].eq_ignore_ascii_case("off") {
+                        loc.auth_request_uri = None;
+                    } else {
+                        loc.auth_request_uri = Some(d.args[0].clone());
+                    }
+                }
+                "auth_request_set" => {
+                    expect_min_args(d, 2)?;
+                    loc.auth_request_set.push((
+                        d.args[0].trim_start_matches('$').to_owned(),
+                        d.args[1].clone(),
+                    ));
                 }
                 "proxy_http_version" => {
                     expect_min_args(d, 1)?;

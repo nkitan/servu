@@ -1,12 +1,17 @@
-//! L7 HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) listener manager with `ArcSwap` hot reload,
-//! `SO_REUSEPORT` / `TCP_NODELAY` tuning, inbound PROXY protocol v1/v2, and `rustls` TLS.
+//! L7 HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) streaming listener manager with `ArcSwap` hot reload,
+//! dynamic listener rebinding on `SIGHUP`, `SO_REUSEPORT` / `TCP_NODELAY` tuning,
+//! inbound PROXY protocol v1/v2, pure-Rust `rustls-rustcrypto` TLS, FastCGI, ACME, and xDS.
 
+pub mod acme;
+pub mod body;
 pub mod engine;
+pub mod fastcgi;
 pub mod router;
 pub mod static_files;
 pub mod tls;
+pub mod xds;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -19,12 +24,12 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes, BytesMut};
 use http::{Request, Response, Version};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use servu_config::ListenConfig;
+use servu_config::{HttpConfig, ListenConfig};
 use servu_core::proxy_protocol::parse_proxy_protocol;
 use servu_core::{Result, ServuError};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -34,32 +39,155 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
-pub use engine::{IncomingMeta, ProxyRuntimeState, process_http_request};
+pub use acme::{AcmeClient, spawn_acme_workers};
+pub use body::{ServuBody, empty_body, full_body};
+pub use engine::{IncomingMeta, ProxyRuntimeState, RequestBody, process_http_request};
 pub use tls::{SniCertResolver, build_quic_tls_config, build_tcp_tls_config};
+pub use xds::spawn_xds_watchers;
 
-/// Combined listener descriptor deduplicated by `(SocketAddr, is_udp_quic)`.
 #[derive(Debug, Clone)]
 struct MergedListenerSpec {
     listen: ListenConfig,
     advertise_h3_port: Option<u16>,
 }
 
-/// Bind and spawn all configured HTTP/1.1, HTTP/2 (TCP/TLS), and HTTP/3 (QUIC/UDP) listeners.
-/// All listeners read `ArcSwap<ProxyRuntimeState>` lock-free per request!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ListenerKey {
+    addr: SocketAddr,
+    is_quic: bool,
+    ssl: bool,
+    proxy_protocol: bool,
+}
+
+/// Manages active TCP & QUIC HTTP listeners and supports live `SIGHUP` rebinding:
+/// adds newly configured `listen` sockets, gracefully stops removed sockets, and keeps
+/// unchanged sockets open without dropping connections.
+#[derive(Debug, Default)]
+pub struct HttpListenerManager {
+    active: HashMap<ListenerKey, (SocketAddr, watch::Sender<bool>)>,
+}
+
+impl HttpListenerManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reconcile running listeners with the current config in `runtime_state`.
+    pub fn sync(
+        &mut self,
+        runtime_state: &Arc<ArcSwap<ProxyRuntimeState>>,
+        global_shutdown: &watch::Receiver<bool>,
+    ) -> Result<Vec<SocketAddr>> {
+        let snap = runtime_state.load_full();
+        let (tcp_specs, quic_specs) = collect_listener_specs(&snap.config.http);
+
+        let mut desired: HashSet<ListenerKey> = HashSet::new();
+        for spec in tcp_specs.values() {
+            desired.insert(ListenerKey {
+                addr: spec.listen.addr,
+                is_quic: false,
+                ssl: spec.listen.ssl,
+                proxy_protocol: spec.listen.proxy_protocol,
+            });
+        }
+        for q in quic_specs.values() {
+            desired.insert(ListenerKey {
+                addr: q.addr,
+                is_quic: true,
+                ssl: true,
+                proxy_protocol: false,
+            });
+        }
+
+        // 1. Stop listeners removed (or whose SSL/PP mode changed) in the reloaded config
+        let to_remove: Vec<ListenerKey> = self
+            .active
+            .keys()
+            .filter(|k| !desired.contains(k))
+            .copied()
+            .collect();
+        for key in to_remove {
+            if let Some((bound, stop_tx)) = self.active.remove(&key) {
+                info!(addr = %bound, quic = key.is_quic, "Stopping removed HTTP listener on reload");
+                let _ = stop_tx.send(true);
+            }
+        }
+
+        // 2. Bind and spawn newly added TCP listeners
+        for (_, spec) in tcp_specs {
+            let key = ListenerKey {
+                addr: spec.listen.addr,
+                is_quic: false,
+                ssl: spec.listen.ssl,
+                proxy_protocol: spec.listen.proxy_protocol,
+            };
+            if self.active.contains_key(&key) {
+                continue;
+            }
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_addr = spawn_single_tcp_listener(
+                spec,
+                Arc::clone(&snap.cert_resolver),
+                Arc::clone(runtime_state),
+                stop_rx,
+                global_shutdown.clone(),
+            )?;
+            self.active.insert(key, (local_addr, stop_tx));
+        }
+
+        // 3. Bind and spawn newly added QUIC / HTTP/3 listeners
+        for (_, q_listen) in quic_specs {
+            let key = ListenerKey {
+                addr: q_listen.addr,
+                is_quic: true,
+                ssl: true,
+                proxy_protocol: false,
+            };
+            if self.active.contains_key(&key) {
+                continue;
+            }
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let local_addr = spawn_single_quic_listener(
+                q_listen,
+                Arc::clone(&snap.cert_resolver),
+                Arc::clone(runtime_state),
+                stop_rx,
+                global_shutdown.clone(),
+            )?;
+            self.active.insert(key, (local_addr, stop_tx));
+        }
+
+        Ok(self.active.values().map(|(a, _)| *a).collect())
+    }
+
+    pub fn shutdown_all(&mut self) {
+        for (_, (_, tx)) in self.active.drain() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Convenience wrapper for spawning initial HTTP listeners.
 pub fn spawn_http_listeners(
     runtime_state: Arc<ArcSwap<ProxyRuntimeState>>,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<Vec<SocketAddr>> {
-    let initial = runtime_state.load_full();
-    let resolver = SniCertResolver::from_http_config(&initial.config.http)?;
+) -> Result<(HttpListenerManager, Vec<SocketAddr>)> {
+    let mut mgr = HttpListenerManager::new();
+    let addrs = mgr.sync(&runtime_state, &shutdown_rx)?;
+    Ok((mgr, addrs))
+}
 
-    // Deduplicate listener bindings across multiple `server {}` virtual hosts sharing a port
+fn collect_listener_specs(
+    http: &HttpConfig,
+) -> (
+    BTreeMap<SocketAddr, MergedListenerSpec>,
+    BTreeMap<SocketAddr, ListenConfig>,
+) {
     let mut tcp_specs: BTreeMap<SocketAddr, MergedListenerSpec> = BTreeMap::new();
     let mut quic_specs: BTreeMap<SocketAddr, ListenConfig> = BTreeMap::new();
 
-    for srv in &initial.config.http.servers {
+    for srv in &http.servers {
         let srv_h3_port = srv.listens.iter().find(|l| l.http3).map(|l| l.addr.port());
-
         for l in &srv.listens {
             if l.http3 || l.udp {
                 quic_specs.entry(l.addr).or_insert_with(|| l.clone());
@@ -80,144 +208,151 @@ pub fn spawn_http_listeners(
             }
         }
     }
+    (tcp_specs, quic_specs)
+}
 
-    let mut bound_addrs = Vec::new();
+fn spawn_single_tcp_listener(
+    spec: MergedListenerSpec,
+    resolver: Arc<SniCertResolver>,
+    state_swap: Arc<ArcSwap<ProxyRuntimeState>>,
+    mut listener_stop: watch::Receiver<bool>,
+    mut global_stop: watch::Receiver<bool>,
+) -> Result<SocketAddr> {
+    let std_listener = bind_tuned_tcp_listener(&spec.listen)?;
+    let local_addr = std_listener
+        .local_addr()
+        .map_err(|e| ServuError::io("reading bound TCP listener local_addr", e))?;
+    let tcp_listener = TcpListener::from_std(std_listener)
+        .map_err(|e| ServuError::io("converting std TcpListener to tokio", e))?;
 
-    // 1. Bind & spawn TCP HTTP/1.1 + HTTP/2 (+ TLS) listeners
-    for (_, spec) in tcp_specs {
-        let std_listener = bind_tuned_tcp_listener(&spec.listen)?;
-        let local_addr = std_listener
-            .local_addr()
-            .map_err(|e| ServuError::io("reading bound TCP listener local_addr", e))?;
-        bound_addrs.push(local_addr);
+    let tls_acceptor = if spec.listen.ssl {
+        let tls_cfg = build_tcp_tls_config(resolver, spec.listen.http2);
+        Some(TlsAcceptor::from(tls_cfg))
+    } else {
+        None
+    };
 
-        let tcp_listener = TcpListener::from_std(std_listener)
-            .map_err(|e| ServuError::io("converting std TcpListener to tokio", e))?;
+    info!(
+        addr = %local_addr,
+        ssl = spec.listen.ssl,
+        http2 = spec.listen.http2,
+        proxy_protocol = spec.listen.proxy_protocol,
+        "Bound Servu L7 TCP listener"
+    );
 
-        let tls_acceptor = if spec.listen.ssl {
-            let tls_cfg = build_tcp_tls_config(Arc::clone(&resolver), spec.listen.http2);
-            Some(TlsAcceptor::from(tls_cfg))
-        } else {
-            None
-        };
+    let listen_cfg = spec.listen;
+    let adv_h3 = spec.advertise_h3_port;
 
-        info!(
-            addr = %local_addr,
-            ssl = spec.listen.ssl,
-            http2 = spec.listen.http2,
-            proxy_protocol = spec.listen.proxy_protocol,
-            "Bound Servu L7 TCP listener"
-        );
-
-        let state_swap = Arc::clone(&runtime_state);
-        let mut rx = shutdown_rx.clone();
-        let listen_cfg = spec.listen;
-        let adv_h3 = spec.advertise_h3_port;
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    accept_res = tcp_listener.accept() => {
-                        match accept_res {
-                            Ok((stream, peer_addr)) => {
-                                let state_now = state_swap.load_full();
-                                let max_downstream = state_now.config.global.overload_max_active_downstream_connections as u64;
-                                let active_now = state_now.telemetry.global.connections_active.load(Ordering::Relaxed);
-                                if max_downstream > 0 && active_now >= max_downstream {
-                                    state_now.telemetry.global.connections_dropped.fetch_add(1, Ordering::Relaxed);
-                                    drop(stream);
-                                    continue;
-                                }
-
-                                let _ = stream.set_nodelay(state_now.config.http.tcp_nodelay);
-                                state_now.telemetry.global.connections_accepted.fetch_add(1, Ordering::Relaxed);
-                                state_now.telemetry.global.connections_active.fetch_add(1, Ordering::Relaxed);
-
-                                let conn_swap = Arc::clone(&state_swap);
-                                let acceptor = tls_acceptor.clone();
-                                let expect_pp = listen_cfg.proxy_protocol;
-
-                                tokio::spawn(async move {
-                                    handle_tcp_connection(
-                                        stream,
-                                        peer_addr,
-                                        local_addr,
-                                        expect_pp,
-                                        acceptor,
-                                        adv_h3,
-                                        conn_swap.clone(),
-                                    )
-                                    .await;
-                                    conn_swap
-                                        .load()
-                                        .telemetry
-                                        .global
-                                        .connections_active
-                                        .fetch_sub(1, Ordering::Relaxed);
-                                });
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accept_res = tcp_listener.accept() => {
+                    match accept_res {
+                        Ok((stream, peer_addr)) => {
+                            let state_now = state_swap.load_full();
+                            let max_downstream = state_now.config.global.overload_max_active_downstream_connections as u64;
+                            let active_now = state_now.telemetry.global.connections_active.load(Ordering::Relaxed);
+                            if max_downstream > 0 && active_now >= max_downstream {
+                                state_now.telemetry.global.connections_dropped.fetch_add(1, Ordering::Relaxed);
+                                drop(stream);
+                                continue;
                             }
-                            Err(e) => {
-                                warn!(error = %e, "TCP accept error");
-                            }
+
+                            let _ = stream.set_nodelay(state_now.config.http.tcp_nodelay);
+                            state_now.telemetry.global.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                            state_now.telemetry.global.connections_active.fetch_add(1, Ordering::Relaxed);
+
+                            let conn_swap = Arc::clone(&state_swap);
+                            let acceptor = tls_acceptor.clone();
+                            let expect_pp = listen_cfg.proxy_protocol;
+
+                            tokio::spawn(async move {
+                                handle_tcp_connection(
+                                    stream,
+                                    peer_addr,
+                                    local_addr,
+                                    expect_pp,
+                                    acceptor,
+                                    adv_h3,
+                                    conn_swap.clone(),
+                                )
+                                .await;
+                                conn_swap
+                                    .load()
+                                    .telemetry
+                                    .global
+                                    .connections_active
+                                    .fetch_sub(1, Ordering::Relaxed);
+                            });
                         }
+                        Err(e) => warn!(error = %e, "TCP accept error"),
                     }
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            break;
+                }
+                _ = listener_stop.changed() => {
+                    if *listener_stop.borrow() { break; }
+                }
+                _ = global_stop.changed() => {
+                    if *global_stop.borrow() { break; }
+                }
+            }
+        }
+    });
+
+    Ok(local_addr)
+}
+
+fn spawn_single_quic_listener(
+    q_listen: ListenConfig,
+    resolver: Arc<SniCertResolver>,
+    state_swap: Arc<ArcSwap<ProxyRuntimeState>>,
+    mut listener_stop: watch::Receiver<bool>,
+    mut global_stop: watch::Receiver<bool>,
+) -> Result<SocketAddr> {
+    let snap = state_swap.load_full();
+    let rustls_quic = build_quic_tls_config(resolver)?;
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_quic)
+        .map_err(|e| ServuError::Tls(format!("QUIC crypto config error: {e}")))?;
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(snap.config.http.http3_max_concurrent_streams.into());
+    server_cfg.transport_config(Arc::new(transport));
+
+    let endpoint = quinn::Endpoint::server(server_cfg, q_listen.addr)
+        .map_err(|e| ServuError::io(format!("binding QUIC/HTTP3 UDP '{}'", q_listen.addr), e))?;
+    let local_quic_addr = endpoint
+        .local_addr()
+        .map_err(|e| ServuError::io("reading QUIC local_addr", e))?;
+
+    info!(addr = %local_quic_addr, "Bound Servu HTTP/3 QUIC UDP listener");
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(incoming) = endpoint.accept() => {
+                    let conn_swap = Arc::clone(&state_swap);
+                    tokio::spawn(async move {
+                        if let Ok(quinn_conn) = incoming.await {
+                            handle_http3_connection(quinn_conn, local_quic_addr, conn_swap).await;
                         }
+                    });
+                }
+                _ = listener_stop.changed() => {
+                    if *listener_stop.borrow() {
+                        endpoint.close(0_u32.into(), b"servu reload listener stop");
+                        break;
+                    }
+                }
+                _ = global_stop.changed() => {
+                    if *global_stop.borrow() {
+                        endpoint.close(0_u32.into(), b"servu graceful shutdown");
+                        break;
                     }
                 }
             }
-        });
-    }
+        }
+    });
 
-    // 2. Bind & spawn UDP QUIC / HTTP/3 listeners
-    for (_, q_listen) in quic_specs {
-        let rustls_quic = build_quic_tls_config(Arc::clone(&resolver))?;
-        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_quic)
-            .map_err(|e| ServuError::Tls(format!("QUIC crypto config error: {e}")))?;
-        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .max_concurrent_bidi_streams(initial.config.http.http3_max_concurrent_streams.into());
-        server_cfg.transport_config(Arc::new(transport));
-
-        let endpoint = quinn::Endpoint::server(server_cfg, q_listen.addr).map_err(|e| {
-            ServuError::io(format!("binding QUIC/HTTP3 UDP '{}'", q_listen.addr), e)
-        })?;
-        let local_quic_addr = endpoint
-            .local_addr()
-            .map_err(|e| ServuError::io("reading QUIC local_addr", e))?;
-        bound_addrs.push(local_quic_addr);
-
-        info!(addr = %local_quic_addr, "Bound Servu HTTP/3 QUIC UDP listener");
-
-        let state_swap = Arc::clone(&runtime_state);
-        let mut rx = shutdown_rx.clone();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    Some(incoming) = endpoint.accept() => {
-                        let conn_swap = Arc::clone(&state_swap);
-                        tokio::spawn(async move {
-                            if let Ok(quinn_conn) = incoming.await {
-                                handle_http3_connection(quinn_conn, local_quic_addr, conn_swap).await;
-                            }
-                        });
-                    }
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            endpoint.close(0_u32.into(), b"servu graceful shutdown");
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    Ok(bound_addrs)
+    Ok(local_quic_addr)
 }
 
 fn bind_tuned_tcp_listener(listen: &ListenConfig) -> Result<std::net::TcpListener> {
@@ -231,7 +366,7 @@ fn bind_tuned_tcp_listener(listen: &ListenConfig) -> Result<std::net::TcpListene
 
     let _ = sock.set_reuse_address(true);
     #[cfg(unix)]
-    if listen.reuseport {
+    if listen.reuseport || std::env::var_os("SERVU_FORCE_REUSEPORT").is_some() {
         let _ = sock.set_reuse_port(true);
     }
     let _ = sock.set_keepalive(listen.so_keepalive);
@@ -334,9 +469,9 @@ async fn serve_hyper_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_streams = state_swap.load().config.http.http2_max_concurrent_streams;
-    let body_limit = max_request_body(&state_swap.load().config);
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let state = state_swap.load_full();
+        let body_limit = max_request_body(&state.config);
         async move {
             let client_upgrade = if req.headers().contains_key(http::header::UPGRADE) {
                 Some(hyper::upgrade::on(&mut req))
@@ -344,22 +479,8 @@ async fn serve_hyper_stream<S>(
                 None
             };
             let (parts, incoming) = req.into_parts();
-            let limit = body_limit;
-            let body_bytes = match http_body_util::Limited::new(incoming, limit)
-                .collect()
-                .await
-            {
-                Ok(col) => col.to_bytes(),
-                Err(_) => {
-                    // Over `client_max_body_size` (or a broken stream): never buffer further.
-                    let (p, b) = engine::build_error_page(
-                        http::StatusCode::PAYLOAD_TOO_LARGE,
-                        &state.config.http.server_tokens,
-                    )
-                    .into_parts();
-                    return Ok::<_, Infallible>(Response::from_parts(p, Full::new(b)));
-                }
-            };
+            let req_body =
+                RequestBody::Streaming(body::limited_incoming_body(incoming, body_limit));
 
             let resp = process_http_request(
                 state,
@@ -367,7 +488,7 @@ async fn serve_hyper_stream<S>(
                 parts.uri,
                 parts.version,
                 parts.headers,
-                body_bytes,
+                req_body,
                 IncomingMeta {
                     remote_addr: peer_addr,
                     local_addr,
@@ -379,8 +500,7 @@ async fn serve_hyper_stream<S>(
             )
             .await;
 
-            let (r_parts, r_bytes) = resp.into_parts();
-            Ok::<_, Infallible>(Response::from_parts(r_parts, Full::new(r_bytes)))
+            Ok::<_, Infallible>(resp)
         }
     });
 
@@ -423,7 +543,7 @@ async fn handle_http3_connection(
             let limit = max_request_body(&state.config);
             while let Ok(Some(mut chunk)) = stream.recv_data().await {
                 if body_buf.len() + chunk.remaining() > limit {
-                    let (p, b) = engine::build_error_page(
+                    let (p, mut b) = engine::build_error_page(
                         http::StatusCode::PAYLOAD_TOO_LARGE,
                         &state.config.http.server_tokens,
                     )
@@ -433,7 +553,13 @@ async fn handle_http3_connection(
                         .await
                         .is_ok()
                     {
-                        let _ = stream.send_data(b).await;
+                        while let Some(Ok(frame)) = b.frame().await {
+                            if let Ok(data) = frame.into_data()
+                                && !data.is_empty()
+                            {
+                                let _ = stream.send_data(data).await;
+                            }
+                        }
                         let _ = stream.finish().await;
                     }
                     return;
@@ -447,7 +573,7 @@ async fn handle_http3_connection(
                 parts.uri,
                 Version::HTTP_3,
                 parts.headers,
-                body_buf.freeze(),
+                RequestBody::Buffered(body_buf.freeze()),
                 IncomingMeta {
                     remote_addr: peer_addr,
                     local_addr,
@@ -459,11 +585,17 @@ async fn handle_http3_connection(
             )
             .await;
 
-            let (r_parts, r_body) = resp.into_parts();
+            // Stream response frames chunk-by-chunk over HTTP/3!
+            let (r_parts, mut r_body) = resp.into_parts();
             let head_resp = Response::from_parts(r_parts, ());
             if stream.send_response(head_resp).await.is_ok() {
-                if !r_body.is_empty() {
-                    let _ = stream.send_data(r_body).await;
+                while let Some(Ok(frame)) = r_body.frame().await {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && stream.send_data(data).await.is_err()
+                    {
+                        break;
+                    }
                 }
                 let _ = stream.finish().await;
             }

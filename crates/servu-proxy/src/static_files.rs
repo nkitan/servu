@@ -1,4 +1,4 @@
-//! High-performance static file serving with `root`/`alias`, path-traversal protection,
+//! High-performance streaming static file serving with `root`/`alias`, path-traversal protection,
 //! `index`, `auto_redirect`, `ETag`/`304`, byte-range `206 Partial Content`, and `autoindex` (HTML & JSON).
 
 use std::collections::HashMap;
@@ -6,24 +6,25 @@ use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
 use servu_config::LocationConfig;
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncSeekExt;
+
+use crate::body::{ServuBody, empty_body, full_body, stream_reader_body};
 
 /// Outcome of attempting to serve a static file or `try_files` candidate.
 #[derive(Debug)]
 pub enum StaticServeOutcome {
-    Response(Response<Bytes>),
+    Response(Response<ServuBody>),
     InternalRedirect(String),
     NotFound,
 }
 
-/// Serve a static asset or directory listing for `loc`.
+/// Serve a static asset or directory listing for `loc` with constant-memory streaming.
 pub async fn serve_static_location(
     method: &Method,
     uri_path: &str,
@@ -125,7 +126,7 @@ pub async fn serve_static_location(
                 Response::builder()
                     .status(StatusCode::MOVED_PERMANENTLY)
                     .header(header::LOCATION, redirect_to)
-                    .body(Bytes::new())
+                    .body(empty_body())
                     .expect("301"),
             );
         }
@@ -167,7 +168,7 @@ async fn try_serve_directory(
     loc: &LocationConfig,
     mime_types: &HashMap<String, String>,
     default_type: &str,
-) -> Option<Response<Bytes>> {
+) -> Option<Response<ServuBody>> {
     let indexes = if loc.index.is_empty() {
         &["index.html".to_owned()][..]
     } else {
@@ -203,7 +204,7 @@ async fn serve_regular_file(
     loc: &LocationConfig,
     mime_types: &HashMap<String, String>,
     default_type: &str,
-) -> Response<Bytes> {
+) -> Response<ServuBody> {
     let file_len = meta.len();
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let mtime_secs = mtime
@@ -223,7 +224,7 @@ async fn serve_regular_file(
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag_val)
             .header(header::LAST_MODIFIED, last_mod_val)
-            .body(Bytes::new())
+            .body(empty_body())
             .expect("304");
     }
 
@@ -240,7 +241,7 @@ async fn serve_regular_file(
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::LAST_MODIFIED, last_mod_val)
-                .body(Bytes::new())
+                .body(empty_body())
                 .expect("304");
         }
     }
@@ -252,26 +253,23 @@ async fn serve_regular_file(
         .map(String::as_str)
         .unwrap_or(default_type);
 
-    // Byte-range `Range: bytes=start-end` support
+    // Streaming byte-range `Range: bytes=start-end` support
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
         && file_len > 0
         && let Some((start, end)) = parse_byte_range(range_hdr, file_len)
     {
-        let chunk_len = (end - start + 1) as usize;
-        let mut body_bytes = Bytes::new();
-        if *method == Method::GET {
+        let chunk_len = end - start + 1;
+        let body = if *method == Method::HEAD {
+            empty_body()
+        } else {
             let Ok(mut file) = fs::File::open(path).await else {
                 return simple_status(StatusCode::INTERNAL_SERVER_ERROR);
             };
             if file.seek(SeekFrom::Start(start)).await.is_err() {
                 return simple_status(StatusCode::RANGE_NOT_SATISFIABLE);
             }
-            let mut buf = vec![0_u8; chunk_len];
-            if file.read_exact(&mut buf).await.is_err() {
-                return simple_status(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            body_bytes = Bytes::from(buf);
-        }
+            stream_reader_body(file, Some(chunk_len))
+        };
 
         let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -286,14 +284,14 @@ async fn serve_regular_file(
         if loc.etag {
             builder = builder.header(header::ETAG, etag_val);
         }
-        return builder.body(body_bytes).expect("206");
+        return builder.body(body).expect("206");
     }
 
     let body = if *method == Method::HEAD {
-        Bytes::new()
+        empty_body()
     } else {
-        match fs::read(path).await {
-            Ok(vec) => Bytes::from(vec),
+        match fs::File::open(path).await {
+            Ok(file) => stream_reader_body(file, Some(file_len)),
             Err(_) => return simple_status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     };
@@ -340,7 +338,7 @@ fn parse_byte_range(hdr: &str, total_len: u64) -> Option<(u64, u64)> {
     }
 }
 
-async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<Bytes> {
+async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<ServuBody> {
     let Ok(mut rd) = fs::read_dir(dir).await else {
         return simple_status(StatusCode::FORBIDDEN);
     };
@@ -381,7 +379,7 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(Bytes::from(payload))
+            .body(full_body(payload))
             .expect("autoindex json");
     }
 
@@ -408,7 +406,7 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(Bytes::from(html))
+        .body(full_body(html))
         .expect("autoindex html")
 }
 
@@ -430,7 +428,7 @@ fn sanitize_join(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(base.join(normalized))
 }
 
-fn simple_status(code: StatusCode) -> Response<Bytes> {
+fn simple_status(code: StatusCode) -> Response<ServuBody> {
     let text = format!(
         "<html><head><title>{}</title></head><body><center><h1>{}</h1></center><hr><center>servu/{}</center></body></html>\n",
         code,
@@ -440,6 +438,6 @@ fn simple_status(code: StatusCode) -> Response<Bytes> {
     Response::builder()
         .status(code)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(Bytes::from(text))
+        .body(full_body(text))
         .expect("simple status")
 }

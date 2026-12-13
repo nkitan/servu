@@ -1,10 +1,12 @@
-//! `servu` — NGINX Plus / Angie compatible command line and process supervisor.
+//! `servu` — NGINX Plus / Angie compatible command line, multi-process master/worker
+//! supervisor, live listener rebinding, counter-preserving reload, xDS, and ACME runtime.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use nix::sys::signal::{Signal, kill};
@@ -13,7 +15,10 @@ use servu_cache::CacheManager;
 use servu_config::{ServuConfig, load_config};
 use servu_core::telemetry::TelemetryRegistry;
 use servu_core::variables::KeyValStore;
-use servu_proxy::{ProxyRuntimeState, spawn_http_listeners};
+use servu_proxy::{
+    ProxyRuntimeState, SniCertResolver, spawn_acme_workers, spawn_http_listeners,
+    spawn_xds_watchers,
+};
 use servu_security::SecurityManager;
 use servu_upstream::{UpstreamManager, spawn_health_checkers};
 use tokio::signal::unix::{SignalKind, signal};
@@ -133,7 +138,9 @@ fn main() -> ExitCode {
     if cli.version {
         eprintln!("servu version: servu/{VERSION}");
         if cli.version_verbose {
-            eprintln!("built with rustc (pure Rust: tokio, hyper, rustls, quinn)");
+            eprintln!(
+                "built with rustc (pure Rust TLS via rustls-rustcrypto, tokio, hyper, quinn)"
+            );
             eprintln!(
                 "configure arguments: --prefix=/etc/servu --conf-path=/etc/servu/servu.conf --pid-path=/run/servu.pid --error-log-path=/var/log/servu/error.log --http-log-path=/var/log/servu/access.log"
             );
@@ -203,7 +210,36 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let threads = cfg.global.worker_processes.resolve();
+    let is_worker_child = std::env::var_os("SERVU_WORKER_ID").is_some();
+
+    // Multi-process Master/Worker supervisor mode (`master_process on;`)
+    if cfg.global.master_process && !is_worker_child {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("servu: [emerg] master runtime failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(run_master_supervisor(&conf, &cli, cfg)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("{e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let threads = if is_worker_child {
+        // Each OS worker process runs a lean multi-thread or 2-thread Tokio pool
+        2
+    } else {
+        cfg.global.worker_processes.resolve()
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()
@@ -217,7 +253,13 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run(conf, cli.prefix, cli.globals, cfg)) {
+    match runtime.block_on(run_worker(
+        conf,
+        cli.prefix,
+        cli.globals,
+        cfg,
+        is_worker_child,
+    )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
@@ -226,12 +268,117 @@ fn main() -> ExitCode {
     }
 }
 
+/// Master process supervisor: writes PID file, spawns `worker_processes` OS worker children
+/// with `SO_REUSEPORT`, respawns crashed workers, and forwards SIGHUP/SIGUSR1/SIGQUIT/SIGTERM.
+async fn run_master_supervisor(conf: &Path, cli: &Cli, cfg: ServuConfig) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let worker_count = cfg.global.worker_processes.resolve().min(64);
+
+    if let Some(parent) = cfg.global.pid_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(e) = fs::write(&cfg.global.pid_file, format!("{}\n", std::process::id())) {
+        warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "master cannot write pid file");
+    }
+
+    let spawn_one = |id: usize| -> anyhow::Result<Child> {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("-c").arg(conf);
+        if let Some(ref p) = cli.prefix {
+            cmd.arg("-p").arg(p);
+        }
+        if let Some(ref g) = cli.globals {
+            cmd.arg("-g").arg(g);
+        }
+        cmd.env("SERVU_WORKER_ID", id.to_string());
+        cmd.env("SERVU_FORCE_REUSEPORT", "1");
+        Ok(cmd.spawn()?)
+    };
+
+    let mut children: Vec<(usize, Child)> = Vec::with_capacity(worker_count);
+    for id in 0..worker_count {
+        children.push((id, spawn_one(id)?));
+    }
+    info!(
+        master_pid = std::process::id(),
+        workers = worker_count,
+        "servu {VERSION} master supervisor started"
+    );
+
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+
+    let forward_signal = |kids: &[(usize, Child)], sig: Signal| {
+        for (_, child) in kids {
+            let _ = kill(Pid::from_raw(child.id() as i32), sig);
+        }
+    };
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                // Respawn any worker process that exited unexpectedly
+                for (id, child) in &mut children {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        warn!(worker_id = *id, ?status, "worker process exited; respawning");
+                        if let Ok(replacement) = spawn_one(*id) {
+                            *child = replacement;
+                        }
+                    }
+                }
+            }
+            _ = hup.recv() => {
+                info!("master received SIGHUP: validating and forwarding reload to workers");
+                if let Err(e) = load_config(conf, cli.prefix.as_deref(), cli.globals.as_deref()) {
+                    error!("master rejected reload config: {e}");
+                } else {
+                    forward_signal(&children, Signal::SIGHUP);
+                }
+            }
+            _ = usr1.recv() => {
+                forward_signal(&children, Signal::SIGUSR1);
+            }
+            _ = quit.recv() => {
+                info!("master received SIGQUIT: graceful worker shutdown");
+                forward_signal(&children, Signal::SIGQUIT);
+                break;
+            }
+            _ = term.recv() => {
+                info!("master received SIGTERM: fast worker shutdown");
+                forward_signal(&children, Signal::SIGTERM);
+                break;
+            }
+            _ = int.recv() => {
+                info!("master received SIGINT: fast worker shutdown");
+                forward_signal(&children, Signal::SIGINT);
+                break;
+            }
+        }
+    }
+
+    for (_, mut child) in children {
+        let _ = child.wait();
+    }
+    let _ = fs::remove_file(&cfg.global.pid_file);
+    Ok(())
+}
+
 fn build_state(
     cfg: Arc<ServuConfig>,
     telemetry: &Arc<TelemetryRegistry>,
     keyvals: &Arc<KeyValStore>,
-) -> Arc<ProxyRuntimeState> {
-    let upstreams = UpstreamManager::from_configs(&cfg.http.upstreams, &cfg.stream.upstreams);
+    prev_upstreams: Option<&UpstreamManager>,
+) -> anyhow::Result<Arc<ProxyRuntimeState>> {
+    let upstreams = match prev_upstreams {
+        Some(prev) => {
+            UpstreamManager::reload_from_configs(prev, &cfg.http.upstreams, &cfg.stream.upstreams)
+        }
+        None => UpstreamManager::from_configs(&cfg.http.upstreams, &cfg.stream.upstreams),
+    };
     let caches = CacheManager::from_configs(&cfg.http.cache_paths, telemetry);
     let security = SecurityManager::from_configs(
         &cfg.http.limit_req_zones,
@@ -239,17 +386,19 @@ fn build_state(
         &cfg.http.stick_tables,
         telemetry,
     );
-    ProxyRuntimeState::build(
+    let cert_resolver = SniCertResolver::from_http_config(&cfg.http)?;
+    Ok(ProxyRuntimeState::build(
         cfg,
         Arc::clone(telemetry),
         upstreams,
         caches,
         security,
         Arc::clone(keyvals),
-    )
+        cert_resolver,
+    ))
 }
 
-fn start_health_checks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) {
+fn start_background_tasks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) {
     let mut clusters = Vec::new();
     for c in state.upstreams.http_clusters.iter() {
         clusters.push((Arc::clone(c.value()), true));
@@ -257,47 +406,66 @@ fn start_health_checks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) {
     for c in state.upstreams.stream_clusters.iter() {
         clusters.push((Arc::clone(c.value()), false));
     }
-    spawn_health_checkers(clusters, state.config.http.health_matches.clone(), rx);
+    spawn_health_checkers(
+        clusters,
+        state.config.http.health_matches.clone(),
+        rx.clone(),
+    );
+    spawn_xds_watchers(
+        &state.config.global,
+        Arc::clone(&state.upstreams),
+        rx.clone(),
+    );
+    spawn_acme_workers(&state.config.http, Arc::clone(&state.cert_resolver), rx);
 }
 
-async fn run(
+async fn run_worker(
     conf: PathBuf,
     prefix: Option<PathBuf>,
     globals: Option<String>,
     cfg: ServuConfig,
+    is_worker_child: bool,
 ) -> anyhow::Result<()> {
     let cfg = Arc::new(cfg);
     let telemetry = TelemetryRegistry::new();
     let keyvals = KeyValStore::new();
 
-    if let Some(parent) = cfg.global.pid_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = fs::write(&cfg.global.pid_file, format!("{}\n", std::process::id())) {
-        warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "cannot write pid file");
+    if !is_worker_child {
+        if let Some(parent) = cfg.global.pid_file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&cfg.global.pid_file, format!("{}\n", std::process::id())) {
+            warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "cannot write pid file");
+        }
     }
 
-    let state = build_state(Arc::clone(&cfg), &telemetry, &keyvals);
+    let state = build_state(Arc::clone(&cfg), &telemetry, &keyvals, None)?;
     let swap = Arc::new(ArcSwap::from(Arc::clone(&state)));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    start_health_checks(&state, shutdown_rx.clone());
+    let (mut bg_stop_tx, bg_stop_rx) = watch::channel(false);
+    start_background_tasks(&state, bg_stop_rx);
 
-    let addrs = spawn_http_listeners(Arc::clone(&swap), shutdown_rx.clone())?;
+    let (mut http_listeners, addrs) = spawn_http_listeners(Arc::clone(&swap), shutdown_rx.clone())?;
     let stream_addrs = servu_stream::spawn_stream_listeners(
         &cfg.stream.servers,
         Arc::clone(&state.upstreams),
         Arc::clone(&telemetry),
         shutdown_rx.clone(),
     )?;
-    info!(http = ?addrs, stream = ?stream_addrs, workers = cfg.global.worker_processes.resolve(), "servu {VERSION} started");
+    info!(
+        http = ?addrs,
+        stream = ?stream_addrs,
+        workers = cfg.global.worker_processes.resolve(),
+        worker_child = is_worker_child,
+        "servu {VERSION} started"
+    );
 
     let mut hup = signal(SignalKind::hangup())?;
     let mut usr1 = signal(SignalKind::user_defined1())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut quit = signal(SignalKind::quit())?;
-    let mut health_stop: Option<watch::Sender<bool>> = None;
 
     loop {
         tokio::select! {
@@ -305,16 +473,37 @@ async fn run(
                 info!("SIGHUP: reloading configuration");
                 match load_config(&conf, prefix.as_deref(), globals.as_deref()) {
                     Ok((new_cfg, _)) => {
-                        let new_state = build_state(Arc::new(new_cfg), &telemetry, &keyvals);
-                        if let Some(old) = health_stop.take() { let _ = old.send(true); }
-                        let (tx, rx) = watch::channel(false);
-                        start_health_checks(&new_state, rx);
-                        health_stop = Some(tx);
-                        swap.store(new_state);
-                        let g = &telemetry.global;
-                        g.reload_generation.fetch_add(1, Ordering::Relaxed);
-                        g.last_reload_epoch_ms.store(servu_upstream::now_epoch_ms(), Ordering::Relaxed);
-                        warn!("reload applied; new/changed `listen` sockets require a restart");
+                        let old_state = swap.load_full();
+                        match build_state(
+                            Arc::new(new_cfg),
+                            &telemetry,
+                            &keyvals,
+                            Some(&old_state.upstreams),
+                        ) {
+                            Ok(new_state) => {
+                                let _ = bg_stop_tx.send(true);
+                                let (tx, rx) = watch::channel(false);
+                                start_background_tasks(&new_state, rx);
+                                bg_stop_tx = tx;
+
+                                swap.store(new_state);
+                                match http_listeners.sync(&swap, &shutdown_rx) {
+                                    Ok(active_addrs) => {
+                                        info!(http = ?active_addrs, "reload applied (listeners reconciled, upstream counters preserved)");
+                                    }
+                                    Err(e) => {
+                                        error!("listener rebind error during reload: {e}");
+                                    }
+                                }
+                                let g = &telemetry.global;
+                                g.reload_generation.fetch_add(1, Ordering::Relaxed);
+                                g.last_reload_epoch_ms.store(servu_upstream::now_epoch_ms(), Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                telemetry.global.config_reload_failures.fetch_add(1, Ordering::Relaxed);
+                                error!("reload state build failed, keeping previous config: {e}");
+                            }
+                        }
                     }
                     Err(e) => {
                         telemetry.global.config_reload_failures.fetch_add(1, Ordering::Relaxed);
@@ -328,15 +517,31 @@ async fn run(
             }
             _ = quit.recv() => {
                 info!("SIGQUIT: graceful shutdown");
+                let _ = bg_stop_tx.send(true);
+                http_listeners.shutdown_all();
                 let _ = shutdown_tx.send(true);
-                tokio::time::sleep(cfg.global.worker_shutdown_timeout.min(std::time::Duration::from_secs(30))).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 break;
             }
-            _ = term.recv() => { info!("SIGTERM: fast shutdown"); let _ = shutdown_tx.send(true); break; }
-            _ = int.recv() => { info!("SIGINT: fast shutdown"); let _ = shutdown_tx.send(true); break; }
+            _ = term.recv() => {
+                info!("SIGTERM: fast shutdown");
+                let _ = bg_stop_tx.send(true);
+                http_listeners.shutdown_all();
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            _ = int.recv() => {
+                info!("SIGINT: fast shutdown");
+                let _ = bg_stop_tx.send(true);
+                http_listeners.shutdown_all();
+                let _ = shutdown_tx.send(true);
+                break;
+            }
         }
     }
 
-    let _ = fs::remove_file(&cfg.global.pid_file);
+    if !is_worker_child {
+        let _ = fs::remove_file(&cfg.global.pid_file);
+    }
     Ok(())
 }

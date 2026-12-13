@@ -99,7 +99,7 @@ impl Default for GlobalConfig {
             worker_rlimit_nofile: 1_048_576,
             worker_shutdown_timeout: Duration::from_secs(30),
             daemon: false,
-            master_process: true,
+            master_process: false,
             pid_file: PathBuf::from("/run/servu.pid"),
             lock_file: PathBuf::from("/run/servu.lock"),
             working_directory: None,
@@ -820,6 +820,9 @@ pub struct HttpServerConfig {
     pub ssl_verify_client: String,
     pub ssl_protocols: Vec<String>,
     pub ssl_ciphers: Option<String>,
+    pub ssl_stapling: Option<bool>,
+    pub ssl_stapling_file: Option<PathBuf>,
+    pub ssl_stapling_responder: Option<String>,
 
     // File serving & routing defaults
     pub root: Option<PathBuf>,
@@ -949,9 +952,13 @@ pub struct LocationConfig {
     pub expires: Option<String>,
     pub client_max_body_size: Option<u64>,
 
-    // Reverse Proxy (`proxy_pass` / `grpc_pass`)
+    // Reverse Proxy (`proxy_pass` / `grpc_pass` / `fastcgi_pass`)
     pub proxy_pass: Option<String>,
     pub grpc_pass: Option<String>,
+    pub fastcgi_pass: Option<String>,
+    pub fastcgi_index: Option<String>,
+    pub fastcgi_params: Vec<(String, String)>,
+    pub fastcgi_keep_conn: bool,
     pub proxy_http_version: String,
     pub proxy_set_headers: Vec<(String, String)>,
     pub proxy_hide_headers: Vec<String>,
@@ -998,6 +1005,14 @@ pub struct LocationConfig {
     pub cors_allow_headers: Option<String>,
     pub cors_max_age: Option<u64>,
 
+    // Response rewriting (`sub_filter`) & subrequest auth (`auth_request`)
+    pub sub_filters: Vec<(String, String)>,
+    pub sub_filter_once: bool,
+    pub sub_filter_types: Vec<String>,
+    pub sub_filter_last_modified: bool,
+    pub auth_request_uri: Option<String>,
+    pub auth_request_set: Vec<(String, String)>,
+
     // Security, Limits, Rewrites, Headers
     pub access_rules: Vec<AccessRule>,
     pub auth_basic_realm: Option<String>,
@@ -1036,6 +1051,10 @@ impl Default for LocationConfig {
             client_max_body_size: None,
             proxy_pass: None,
             grpc_pass: None,
+            fastcgi_pass: None,
+            fastcgi_index: None,
+            fastcgi_params: Vec::new(),
+            fastcgi_keep_conn: false,
             proxy_http_version: "1.1".into(),
             proxy_set_headers: Vec::new(),
             proxy_hide_headers: Vec::new(),
@@ -1077,6 +1096,12 @@ impl Default for LocationConfig {
             cors_allow_methods: None,
             cors_allow_headers: None,
             cors_max_age: None,
+            sub_filters: Vec::new(),
+            sub_filter_once: true,
+            sub_filter_types: vec!["text/html".into()],
+            sub_filter_last_modified: false,
+            auth_request_uri: None,
+            auth_request_set: Vec::new(),
             access_rules: Vec::new(),
             auth_basic_realm: None,
             auth_basic_user_file: None,
