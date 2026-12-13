@@ -1,4 +1,6 @@
-//! Lock-free L7 HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and gRPC request processing pipeline.
+//! Lock-free L7 HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC, and FastCGI streaming pipeline
+//! with `sub_filter`, `auth_request`, response caching, Envoy hedging/mirroring/faults,
+//! and constant-memory body streaming.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -14,7 +16,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version, header};
-use http_body_util::{BodyExt, Full};
+use http_body::Body as _;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -42,9 +44,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::body::{ServuBody, collect_body_bytes, empty_body, full_body, incoming_to_servu_body};
+use crate::fastcgi::execute_fastcgi;
 use crate::router::{CompiledHttpRouter, CompiledLocation, CompiledVirtualServer, apply_rewrite};
 use crate::static_files::{StaticServeOutcome, serve_static_location};
-use crate::tls::build_upstream_tls_client_config;
+use crate::tls::{SniCertResolver, build_upstream_tls_client_config};
+
+/// Maximum response body size eligible for in-memory gzip / `sub_filter` (2 MiB).
+/// Larger responses stream straight through with constant memory.
+const MAX_TRANSFORM_BUFFER_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Lock-free hot-path runtime snapshot held inside `ArcSwap<ProxyRuntimeState>`.
 #[derive(Debug)]
@@ -56,7 +64,8 @@ pub struct ProxyRuntimeState {
     pub caches: Arc<CacheManager>,
     pub security: Arc<SecurityManager>,
     pub keyvals: Arc<KeyValStore>,
-    pub http_pool: Client<HttpConnector, Full<Bytes>>,
+    pub cert_resolver: Arc<SniCertResolver>,
+    pub http_pool: Client<HttpConnector, ServuBody>,
     pub tls_client_noverify: Arc<ClientConfig>,
     pub tls_client_verify: Arc<ClientConfig>,
     pub access_loggers: Mutex<HashMap<PathBuf, Arc<Mutex<File>>>>,
@@ -70,6 +79,7 @@ impl ProxyRuntimeState {
         caches: Arc<CacheManager>,
         security: Arc<SecurityManager>,
         keyvals: Arc<KeyValStore>,
+        cert_resolver: Arc<SniCertResolver>,
     ) -> Arc<Self> {
         for zone_name in config.http.keyval_zones.keys() {
             keyvals.ensure_zone(zone_name);
@@ -95,6 +105,7 @@ impl ProxyRuntimeState {
             caches,
             security,
             keyvals,
+            cert_resolver,
             http_pool,
             tls_client_noverify: build_upstream_tls_client_config(false),
             tls_client_verify: build_upstream_tls_client_config(true),
@@ -151,6 +162,51 @@ impl ProxyRuntimeState {
     }
 }
 
+/// Incoming client body: kept streaming until a handler explicitly needs buffering.
+#[derive(Debug)]
+pub enum RequestBody {
+    Streaming(ServuBody),
+    Buffered(Bytes),
+}
+
+impl RequestBody {
+    pub fn known_len(&self) -> Option<u64> {
+        match self {
+            Self::Buffered(b) => Some(b.len() as u64),
+            Self::Streaming(s) => s.size_hint().exact(),
+        }
+    }
+
+    pub fn into_servu_body(self) -> ServuBody {
+        match self {
+            Self::Streaming(s) => s,
+            Self::Buffered(b) => full_body(b),
+        }
+    }
+
+    pub async fn materialize(self, max_bytes: u64) -> std::result::Result<Bytes, StatusCode> {
+        match self {
+            Self::Buffered(b) => {
+                if max_bytes > 0 && (b.len() as u64) > max_bytes {
+                    Err(StatusCode::PAYLOAD_TOO_LARGE)
+                } else {
+                    Ok(b)
+                }
+            }
+            Self::Streaming(s) => {
+                let bytes = collect_body_bytes(s)
+                    .await
+                    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+                if max_bytes > 0 && (bytes.len() as u64) > max_bytes {
+                    Err(StatusCode::PAYLOAD_TOO_LARGE)
+                } else {
+                    Ok(bytes)
+                }
+            }
+        }
+    }
+}
+
 /// Metadata characterizing an incoming client request across HTTP/1.1, HTTP/2, or HTTP/3.
 #[derive(Debug)]
 pub struct IncomingMeta {
@@ -162,16 +218,16 @@ pub struct IncomingMeta {
     pub client_upgrade: Option<OnUpgrade>,
 }
 
-/// Process a unified HTTP request and return a full `Response<Bytes>`.
+/// Process a unified HTTP request and return a streaming `Response<ServuBody>`.
 pub async fn process_http_request(
     state: Arc<ProxyRuntimeState>,
     method: Method,
     mut uri: Uri,
     version: Version,
     headers: HeaderMap,
-    body: Bytes,
+    body: RequestBody,
     mut meta: IncomingMeta,
-) -> Response<Bytes> {
+) -> Response<ServuBody> {
     let start_instant = Instant::now();
     state
         .telemetry
@@ -227,7 +283,13 @@ pub async fn process_http_request(
         .cloned()
         .unwrap_or_else(|| "_".into());
 
-    let req_bytes_approx = (body.len() + uri.path().len() + headers.len() * 32) as u64;
+    let content_len_hdr = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let req_bytes_approx = body.known_len().unwrap_or(content_len_hdr)
+        + (uri.path().len() + headers.len() * 32) as u64;
 
     let mut ctx = RequestContext {
         request_id,
@@ -253,7 +315,6 @@ pub async fn process_http_request(
         custom_vars: HashMap::new(),
     };
 
-    // Evaluate dynamic `geo`, `map`, `split_clients`, `keyval`, and server `set` variables
     state.router.evaluate_dynamic_variables(&mut ctx);
     for kv in &state.config.http.keyval_bindings {
         let lookup_key = ctx.interpolate(&kv.key_template);
@@ -266,7 +327,6 @@ pub async fn process_http_request(
         ctx.custom_vars.insert(k.clone(), val);
     }
 
-    // Track `status_zone` at server level
     let srv_zone_name = vhost
         .config
         .status_zone
@@ -280,7 +340,7 @@ pub async fn process_http_request(
         &state,
         vhost,
         &mut ctx,
-        &body,
+        body,
         &mut meta,
         &mut loc_zone_tracker,
     )
@@ -295,15 +355,23 @@ pub async fn process_http_request(
             response = Response::builder()
                 .status(StatusCode::FOUND)
                 .header(header::LOCATION, err_target.as_str())
-                .body(Bytes::new())
+                .body(empty_body())
                 .expect("302 error_page");
         } else if let Some(named_loc) = vhost
             .match_named_location(err_target)
             .or_else(|| vhost.match_location(err_target, true))
         {
             let orig_status = response.status();
-            let mut fallback_resp =
-                execute_location(&state, vhost, named_loc, &mut ctx, &body, &mut meta, 1).await;
+            let mut fallback_resp = execute_location(
+                &state,
+                vhost,
+                named_loc,
+                &mut ctx,
+                RequestBody::Buffered(Bytes::new()),
+                &mut meta,
+                1,
+            )
+            .await;
             if !err_target.starts_with('@') {
                 *fallback_resp.status_mut() = orig_status;
             }
@@ -311,14 +379,24 @@ pub async fn process_http_request(
         }
     }
 
-    // Apply `Server` header (`server_tokens`) & HTTP/3 `Alt-Svc` & `X-Request-ID`
     finalize_common_headers(&state, &ctx, meta.advertise_h3_port, &mut response);
 
-    // Optional pure-Rust Gzip compression (`gzip on;`)
-    maybe_gzip_compress(&state, &headers, &method, &mut response);
+    // Optional pure-Rust Gzip compression (only buffers small eligible text/JSON responses!)
+    response = maybe_gzip_compress(&state, &headers, &method, response).await;
 
     let final_status = response.status().as_u16();
-    let sent_bytes = response.body().len() as u64;
+    let sent_bytes = response
+        .body()
+        .size_hint()
+        .exact()
+        .or_else(|| {
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
     ctx.status = final_status;
     ctx.body_bytes_sent = sent_bytes;
     ctx.request_time_secs = start_instant.elapsed().as_secs_f64();
@@ -328,7 +406,6 @@ pub async fn process_http_request(
         lz.on_request_finish(final_status, sent_bytes);
     }
 
-    // Emit formatted access log line
     let log_target = vhost
         .config
         .access_log
@@ -359,16 +436,14 @@ async fn execute_vhost_pipeline(
     state: &Arc<ProxyRuntimeState>,
     vhost: &CompiledVirtualServer,
     ctx: &mut RequestContext,
-    body: &Bytes,
+    body: RequestBody,
     meta: &mut IncomingMeta,
     loc_zone_out: &mut Option<Arc<servu_core::telemetry::HttpZoneStats>>,
-) -> Response<Bytes> {
-    // 1. Server-level `return`
+) -> Response<ServuBody> {
     if let Some(ref ret) = vhost.config.return_action {
         return render_return_action(ret, ctx);
     }
 
-    // 2. Server-level `rewrite` rules
     let mut current_path = ctx.uri.path().to_owned();
     for rw in &vhost.rewrites {
         if let Some(target) = apply_rewrite(rw, &current_path, ctx) {
@@ -389,7 +464,7 @@ async fn execute_vhost_pipeline(
         }
     }
 
-    // 3. ACME HTTP-01 challenge responder (`/.well-known/acme-challenge/<token>`)
+    // ACME HTTP-01 challenge responder (`/.well-known/acme-challenge/<token>`)
     if let Some(token) = ctx.uri.path().strip_prefix("/.well-known/acme-challenge/")
         && !token.contains('/')
         && let Some(ref acme_name) = vhost.config.acme_client
@@ -400,12 +475,11 @@ async fn execute_vhost_pipeline(
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(Bytes::from(key_auth))
+                .body(full_body(key_auth))
                 .expect("acme response");
         }
     }
 
-    // 4. Match `location` (with up to 8 internal redirect hops for `rewrite ... last` & `try_files`)
     for depth in 0..8 {
         let path_now = ctx.uri.path().to_owned();
         let loc_opt = if path_now.starts_with('@') {
@@ -425,13 +499,11 @@ async fn execute_vhost_pipeline(
             *loc_zone_out = Some(lz);
         }
 
-        // Location-level `set` variables
         for (k, tmpl) in &loc.config.set_vars {
             let v = ctx.interpolate(tmpl);
             ctx.custom_vars.insert(k.clone(), v);
         }
 
-        // Location-level `rewrite` rules
         let mut restart_routing = false;
         for rw in &loc.rewrites {
             let p = ctx.uri.path().to_owned();
@@ -473,25 +545,32 @@ fn execute_location<'a>(
     vhost: &'a CompiledVirtualServer,
     loc: &'a CompiledLocation,
     ctx: &'a mut RequestContext,
-    body: &'a Bytes,
+    body: RequestBody,
     meta: &'a mut IncomingMeta,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<Bytes>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<ServuBody>> + Send + 'a>> {
     Box::pin(async move {
         let cfg = &loc.config;
 
-        // 1. Body size check (`client_max_body_size`)
+        // 1. Fast-reject `Content-Length` > `client_max_body_size` before reading a single byte
         let max_body = cfg
             .client_max_body_size
             .unwrap_or(state.config.http.client_max_body_size);
-        if max_body > 0 && (body.len() as u64) > max_body {
+        let declared_len = ctx
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| body.known_len())
+            .unwrap_or(0);
+        if max_body > 0 && declared_len > max_body {
             return build_error_page(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &state.config.http.server_tokens,
             );
         }
 
-        // 2. CORS preflight & response headers (`cors_allow_origin`)
+        // 2. CORS preflight
         if ctx.method == Method::OPTIONS
             && let Some(ref origin) = cfg.cors_allow_origin
         {
@@ -513,17 +592,17 @@ fn execute_location<'a>(
             if let Some(max_age) = cfg.cors_max_age {
                 resp = resp.header(header::ACCESS_CONTROL_MAX_AGE, max_age.to_string());
             }
-            return resp.body(Bytes::new()).expect("cors options");
+            return resp.body(empty_body()).expect("cors options");
         }
 
-        // 3. IP/CIDR Access Control (`allow` / `deny`)
+        // 3. IP/CIDR Access Control
         if !cfg.access_rules.is_empty()
             && !evaluate_access_rules(&cfg.access_rules, ctx.remote_addr.ip())
         {
             return build_error_page(StatusCode::FORBIDDEN, &state.config.http.server_tokens);
         }
 
-        // 4. Edge WAF inspection (`waf on;`)
+        // 4. Edge WAF inspection
         if cfg.waf_enabled.unwrap_or(false) {
             let pq = ctx
                 .uri
@@ -553,7 +632,7 @@ fn execute_location<'a>(
             }
         }
 
-        // 5. HTTP Basic Auth (`auth_basic`)
+        // 5. HTTP Basic Auth
         if let (Some(realm), Some(user_file)) = (&cfg.auth_basic_realm, &cfg.auth_basic_user_file) {
             let auth_hdr = ctx
                 .headers
@@ -563,21 +642,18 @@ fn execute_location<'a>(
                 return Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
                     .header(header::WWW_AUTHENTICATE, format!("Basic realm=\"{realm}\""))
-                    .body(Bytes::from_static(b"401 Authorization Required\n"))
+                    .body(full_body("401 Authorization Required\n"))
                     .expect("401 basic");
             }
         }
 
-        // 6. NGINX Plus JWT Auth (`auth_jwt`)
+        // 6. NGINX Plus JWT Auth
         if let Some(ref realm) = cfg.auth_jwt_realm {
             let secret_bytes = if let Some(ref s) = cfg.auth_jwt_secret {
                 Some(s.as_bytes().to_vec())
             } else if let Some(ref kf) = cfg.auth_jwt_key_file {
                 std::fs::read(kf)
-                    .map(|v| {
-                        let trimmed = String::from_utf8_lossy(&v).trim().to_owned();
-                        trimmed.into_bytes()
-                    })
+                    .map(|v| String::from_utf8_lossy(&v).trim().as_bytes().to_vec())
                     .ok()
             } else {
                 None
@@ -607,9 +683,68 @@ fn execute_location<'a>(
                             header::WWW_AUTHENTICATE,
                             format!("Bearer realm=\"{realm}\""),
                         )
-                        .body(Bytes::from_static(b"401 Unauthorized (Invalid JWT)\n"))
+                        .body(full_body("401 Unauthorized (Invalid JWT)\n"))
                         .expect("401 jwt");
                 }
+            }
+        }
+
+        // 6b. NGINX `auth_request` internal subrequest authentication
+        if let Some(ref auth_uri_str) = cfg.auth_request_uri
+            && depth < 6
+            && let Some(auth_loc) = vhost.match_location(auth_uri_str, true)
+        {
+            let mut sub_ctx = ctx.clone();
+            sub_ctx.method = Method::GET;
+            if let Ok(parsed_auth_uri) = auth_uri_str.parse::<Uri>() {
+                sub_ctx.uri = parsed_auth_uri;
+            }
+            sub_ctx.headers.remove(header::CONTENT_LENGTH);
+            let mut sub_meta = IncomingMeta {
+                remote_addr: meta.remote_addr,
+                local_addr: meta.local_addr,
+                is_tls: meta.is_tls,
+                ssl_protocol: meta.ssl_protocol,
+                advertise_h3_port: None,
+                client_upgrade: None,
+            };
+            let auth_resp = execute_location(
+                state,
+                vhost,
+                auth_loc,
+                &mut sub_ctx,
+                RequestBody::Buffered(Bytes::new()),
+                &mut sub_meta,
+                depth + 1,
+            )
+            .await;
+
+            // Populate `$upstream_http_<header>` variables for `auth_request_set`
+            for (k, v) in auth_resp.headers() {
+                if let Ok(vs) = v.to_str() {
+                    let var_key = format!("upstream_http_{}", k.as_str().replace('-', "_"));
+                    sub_ctx.custom_vars.insert(var_key, vs.to_owned());
+                }
+            }
+            for (var_name, tmpl) in &cfg.auth_request_set {
+                let val = sub_ctx.interpolate(tmpl);
+                ctx.custom_vars.insert(var_name.clone(), val);
+            }
+
+            let code = auth_resp.status();
+            if !code.is_success() {
+                if code == StatusCode::UNAUTHORIZED || code == StatusCode::FORBIDDEN {
+                    let mut deny = build_error_page(code, &state.config.http.server_tokens);
+                    if let Some(www_auth) = auth_resp.headers().get(header::WWW_AUTHENTICATE) {
+                        deny.headers_mut()
+                            .insert(header::WWW_AUTHENTICATE, www_auth.clone());
+                    }
+                    return deny;
+                }
+                return build_error_page(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &state.config.http.server_tokens,
+                );
             }
         }
 
@@ -657,28 +792,40 @@ fn execute_location<'a>(
             return resp;
         }
 
-        // 10. Built-in Special Handlers (`status;`, `api;`, `prometheus;`, `haproxy_stats;`, `stub_status;`, `tarpit;`)
+        // 10. Built-in Special Handlers
         if let Some(ref special) = cfg.special_handler {
             let api_ctx = state.api_context();
             let mut resp = match special {
-                SpecialHandler::AngieStatus => {
-                    handle_angie_status(&api_ctx, &cfg.pattern, ctx.uri.path())
-                }
-                SpecialHandler::NginxPlusApi { write } => handle_nginx_plus_api(
+                SpecialHandler::AngieStatus => bytes_resp_to_streaming(handle_angie_status(
                     &api_ctx,
                     &cfg.pattern,
-                    &ctx.method,
                     ctx.uri.path(),
-                    body,
-                    *write,
-                ),
-                SpecialHandler::PrometheusMetrics => handle_prometheus_metrics(&api_ctx),
-                SpecialHandler::HaproxyStats => handle_haproxy_stats(&api_ctx, ctx.uri.query()),
-                SpecialHandler::StubStatus => handle_stub_status(&api_ctx),
+                )),
+                SpecialHandler::NginxPlusApi { write } => {
+                    let req_bytes = match body.materialize(max_body).await {
+                        Ok(b) => b,
+                        Err(sc) => return build_error_page(sc, &state.config.http.server_tokens),
+                    };
+                    bytes_resp_to_streaming(handle_nginx_plus_api(
+                        &api_ctx,
+                        &cfg.pattern,
+                        &ctx.method,
+                        ctx.uri.path(),
+                        &req_bytes,
+                        *write,
+                    ))
+                }
+                SpecialHandler::PrometheusMetrics => {
+                    bytes_resp_to_streaming(handle_prometheus_metrics(&api_ctx))
+                }
+                SpecialHandler::HaproxyStats => {
+                    bytes_resp_to_streaming(handle_haproxy_stats(&api_ctx, ctx.uri.query()))
+                }
+                SpecialHandler::StubStatus => bytes_resp_to_streaming(handle_stub_status(&api_ctx)),
                 SpecialHandler::HealthEndpoint => Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Bytes::from_static(b"{\"status\":\"healthy\"}\n"))
+                    .body(full_body("{\"status\":\"healthy\"}\n"))
                     .expect("health"),
                 SpecialHandler::Tarpit { delay, status } => {
                     tokio::time::sleep(*delay).await;
@@ -691,7 +838,7 @@ fn execute_location<'a>(
             return resp;
         }
 
-        // 11. Envoy Fault Injection (`fault_delay_*`, `fault_abort_*`)
+        // 11. Envoy Fault Injection
         if cfg.fault_delay_percent > 0.0
             && !cfg.fault_delay_duration.is_zero()
             && rand::thread_rng().gen_range(0.0..100.0) < cfg.fault_delay_percent
@@ -712,29 +859,66 @@ fn execute_location<'a>(
             return resp;
         }
 
-        // 12. Reverse Proxy / gRPC Proxy (`proxy_pass` / `grpc_pass`)
-        if let Some(target_pass) = cfg.proxy_pass.as_ref().or(cfg.grpc_pass.as_ref()) {
-            let is_grpc = cfg.grpc_pass.is_some();
-            let mut resp =
-                execute_reverse_proxy(state, cfg, target_pass, is_grpc, ctx, body, meta).await;
-
-            // Record HAProxy Stick Table stats if enabled (`stick_on`)
-            if let Some(ref st_name) = cfg.stick_table_track
-                && let Some(st) = state.security.stick_tables.get(st_name)
-            {
-                st.record(
-                    &ctx.remote_addr.ip().to_string(),
-                    resp.status().as_u16(),
-                    ctx.request_length,
-                    resp.body().len() as u64,
-                );
-            }
-
+        // 12a. FastCGI (`fastcgi_pass`)
+        if let Some(ref fcgi_target) = cfg.fastcgi_pass {
+            let stdin_bytes = match body.materialize(max_body).await {
+                Ok(b) => b,
+                Err(sc) => return build_error_page(sc, &state.config.http.server_tokens),
+            };
+            let addr = ctx.interpolate(fcgi_target);
+            let target_addr = if let Some(cluster) = state.upstreams.get_http(&addr) {
+                match cluster.acquire_peer(SelectionInput::default()).await {
+                    Ok(lease) => lease.peer.address.clone(),
+                    Err(_) => {
+                        return build_error_page(
+                            StatusCode::BAD_GATEWAY,
+                            &state.config.http.server_tokens,
+                        );
+                    }
+                }
+            } else {
+                addr
+            };
+            let t0 = Instant::now();
+            let mut resp = match execute_fastcgi(&target_addr, cfg, ctx, &stdin_bytes).await {
+                Ok(r) => {
+                    ctx.upstream_addr = Some(target_addr);
+                    ctx.upstream_status = Some(r.status().as_u16());
+                    ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
+                    bytes_resp_to_streaming(r)
+                }
+                Err(sc) => build_error_page(sc, &state.config.http.server_tokens),
+            };
+            resp = maybe_apply_sub_filters(cfg, ctx, resp).await;
             apply_location_headers(cfg, ctx, &mut resp);
             return resp;
         }
 
-        // 13. Static File Server (`root`, `alias`, `try_files`, `autoindex`)
+        // 12b. Reverse Proxy / gRPC Proxy (`proxy_pass` / `grpc_pass`)
+        if let Some(target_pass) = cfg.proxy_pass.as_ref().or(cfg.grpc_pass.as_ref()) {
+            let is_grpc = cfg.grpc_pass.is_some();
+            let mut resp =
+                execute_reverse_proxy(state, cfg, target_pass, is_grpc, ctx, body, max_body, meta)
+                    .await;
+
+            if let Some(ref st_name) = cfg.stick_table_track
+                && let Some(st) = state.security.stick_tables.get(st_name)
+            {
+                let out_len = resp.body().size_hint().exact().unwrap_or(0);
+                st.record(
+                    &ctx.remote_addr.ip().to_string(),
+                    resp.status().as_u16(),
+                    ctx.request_length,
+                    out_len,
+                );
+            }
+
+            resp = maybe_apply_sub_filters(cfg, ctx, resp).await;
+            apply_location_headers(cfg, ctx, &mut resp);
+            return resp;
+        }
+
+        // 13. Streaming Static File Server
         match serve_static_location(
             &ctx.method,
             ctx.uri.path(),
@@ -747,6 +931,7 @@ fn execute_location<'a>(
         .await
         {
             StaticServeOutcome::Response(mut resp) => {
+                resp = maybe_apply_sub_filters(cfg, ctx, resp).await;
                 apply_location_headers(cfg, ctx, &mut resp);
                 resp
             }
@@ -766,6 +951,11 @@ fn execute_location<'a>(
             _ => build_error_page(StatusCode::NOT_FOUND, &state.config.http.server_tokens),
         }
     })
+}
+
+fn bytes_resp_to_streaming(resp: Response<Bytes>) -> Response<ServuBody> {
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(parts, full_body(body))
 }
 
 #[derive(Debug, Clone)]
@@ -806,31 +996,157 @@ fn parse_pass_target(raw: &str, is_grpc: bool) -> ParsedPassTarget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_reverse_proxy(
     state: &Arc<ProxyRuntimeState>,
     loc: &LocationConfig,
     raw_pass: &str,
     is_grpc: bool,
     ctx: &mut RequestContext,
-    body: &Bytes,
+    body: RequestBody,
+    max_body: u64,
     meta: &mut IncomingMeta,
-) -> Response<Bytes> {
+) -> Response<ServuBody> {
     let interpolated_pass = ctx.interpolate(raw_pass);
     let target = parse_pass_target(&interpolated_pass, is_grpc);
     ctx.custom_vars
         .insert("proxy_host".into(), target.cluster_or_host.clone());
 
+    let want_mirror = loc.mirror_uri.as_ref().is_some_and(|m| !m.is_empty())
+        && rand::thread_rng().gen_range(0.0..100.0) < loc.shadow_sample_percent;
+
+    // Decide whether we can stream the request body straight to upstream in O(1) memory:
+    // Any non-mirror, non-hedged upload (`POST`/`PUT`/`PATCH`) or direct host proxy streams directly!
+    let cluster_opt = state.upstreams.get_http(&target.cluster_or_host);
+    let can_stream_req = !want_mirror
+        && !loc.hedged_requests
+        && (cluster_opt.is_none()
+            || loc.proxy_next_upstream_tries <= 1
+            || (matches!(ctx.method, Method::POST | Method::PUT | Method::PATCH)
+                && !loc
+                    .proxy_next_upstream
+                    .iter()
+                    .any(|p| p == "non_idempotent")));
+
+    if can_stream_req && loc.proxy_cache_zone.is_none() {
+        let upstream_pq = build_upstream_uri(loc, &target, &ctx.uri);
+        if let Some(cluster) = cluster_opt {
+            let sticky_token = extract_sticky_token(&cluster, ctx);
+            let hash_key = match &cluster.method {
+                servu_config::LoadBalanceMethod::Hash { key_template, .. } => {
+                    Some(ctx.interpolate(key_template))
+                }
+                _ => None,
+            };
+            let lease = match cluster
+                .acquire_peer(SelectionInput {
+                    client_ip: Some(ctx.remote_addr.ip()),
+                    hash_key: hash_key.as_deref(),
+                    sticky_token: sticky_token.as_deref(),
+                    excluded_peer_ids: &[],
+                })
+                .await
+            {
+                Ok(l) => l,
+                Err(servu_core::ServuError::CircuitBreakerOpen(_)) => {
+                    return build_error_page(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &state.config.http.server_tokens,
+                    );
+                }
+                Err(_) => {
+                    return build_error_page(
+                        StatusCode::BAD_GATEWAY,
+                        &state.config.http.server_tokens,
+                    );
+                }
+            };
+            let peer_addr = lease.peer.address.clone();
+            let t0 = Instant::now();
+            return match send_streaming_backend_request(
+                state,
+                loc,
+                &target,
+                &peer_addr,
+                &upstream_pq,
+                ctx,
+                body.into_servu_body(),
+                meta.client_upgrade.take(),
+            )
+            .await
+            {
+                Ok(mut resp) => {
+                    let code = resp.status().as_u16();
+                    let resp_len = resp.body().size_hint().exact().unwrap_or(0);
+                    cluster.record_outcome(
+                        &lease.peer,
+                        Some(code),
+                        t0.elapsed(),
+                        ctx.request_length,
+                        resp_len,
+                        false,
+                    );
+                    ctx.upstream_addr = Some(peer_addr);
+                    ctx.upstream_status = Some(code);
+                    ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
+                    if let Some(ref set_cookie) = lease.set_sticky_cookie
+                        && let Ok(hv) = HeaderValue::from_str(set_cookie)
+                    {
+                        resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                    resp
+                }
+                Err(sc) => {
+                    cluster.record_outcome(
+                        &lease.peer,
+                        None,
+                        t0.elapsed(),
+                        ctx.request_length,
+                        0,
+                        true,
+                    );
+                    build_error_page(sc, &state.config.http.server_tokens)
+                }
+            };
+        } else {
+            let t0 = Instant::now();
+            return match send_streaming_backend_request(
+                state,
+                loc,
+                &target,
+                &target.cluster_or_host,
+                &upstream_pq,
+                ctx,
+                body.into_servu_body(),
+                meta.client_upgrade.take(),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    ctx.upstream_addr = Some(target.cluster_or_host.clone());
+                    ctx.upstream_status = Some(resp.status().as_u16());
+                    ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
+                    resp
+                }
+                Err(sc) => build_error_page(sc, &state.config.http.server_tokens),
+            };
+        }
+    }
+
+    // Materialize request body for replayable routes (retries, hedging, mirroring, cache)
+    let body_bytes = match body.materialize(max_body).await {
+        Ok(b) => b,
+        Err(sc) => return build_error_page(sc, &state.config.http.server_tokens),
+    };
+
     // Envoy Fire-and-Forget Traffic Mirroring / Shadowing (`mirror`)
-    if let Some(ref mirror_target) = loc.mirror_uri
-        && !mirror_target.is_empty()
-        && rand::thread_rng().gen_range(0.0..100.0) < loc.shadow_sample_percent
-    {
+    if want_mirror && let Some(ref mirror_target) = loc.mirror_uri {
         let shadow_state = Arc::clone(state);
         let shadow_url = ctx.interpolate(mirror_target);
         let shadow_method = ctx.method.clone();
         let shadow_headers = ctx.headers.clone();
         let shadow_body = if loc.mirror_request_body {
-            body.clone()
+            body_bytes.clone()
         } else {
             Bytes::new()
         };
@@ -852,7 +1168,7 @@ async fn execute_reverse_proxy(
         });
     }
 
-    // Check Response Cache (`proxy_cache`) & NGINX+ `PURGE`
+    // Response Cache (`proxy_cache`) & NGINX+ `PURGE`
     let cache_zone = loc
         .proxy_cache_zone
         .as_deref()
@@ -871,7 +1187,7 @@ async fn execute_reverse_proxy(
             return Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Bytes::from(format!(
+                .body(full_body(format!(
                     "{{\"purged\":{purged},\"key\":\"{cache_key}\"}}\n"
                 )))
                 .expect("purge response");
@@ -911,23 +1227,31 @@ async fn execute_reverse_proxy(
                     } else {
                         "MISS"
                     });
-                    let upstream_resp =
-                        forward_to_upstream_with_retries(state, loc, &target, ctx, body, meta)
-                            .await;
+                    let upstream_resp = forward_to_upstream_with_retries(
+                        state,
+                        loc,
+                        &target,
+                        ctx,
+                        &body_bytes,
+                        meta,
+                    )
+                    .await;
 
                     match upstream_resp {
-                        Ok(mut resp) => {
+                        Ok(resp) => {
+                            let (parts, resp_body) = resp.into_parts();
+                            let collected = collect_body_bytes(resp_body).await.unwrap_or_default();
                             let no_cache = loc.proxy_no_cache_vars.iter().any(|v| {
                                 let val = ctx.interpolate(v);
                                 !val.is_empty() && val != "0"
                             });
-                            let cc_hdr = resp
-                                .headers()
+                            let cc_hdr = parts
+                                .headers
                                 .get(header::CACHE_CONTROL)
                                 .and_then(|v| v.to_str().ok());
                             if !no_cache
                                 && let Some(ttl) = resolve_cache_ttl(
-                                    resp.status().as_u16(),
+                                    parts.status.as_u16(),
                                     cc_hdr,
                                     &loc.proxy_cache_valid,
                                 )
@@ -936,8 +1260,8 @@ async fn execute_reverse_proxy(
                                     .duration_since(UNIX_EPOCH)
                                     .unwrap_or(Duration::ZERO)
                                     .as_millis() as u64;
-                                let headers_vec: Vec<(String, String)> = resp
-                                    .headers()
+                                let headers_vec: Vec<(String, String)> = parts
+                                    .headers
                                     .iter()
                                     .filter_map(|(k, v)| {
                                         v.to_str()
@@ -947,16 +1271,16 @@ async fn execute_reverse_proxy(
                                     .collect();
                                 cz.put(CachedResponse {
                                     key: cache_key,
-                                    status: resp.status().as_u16(),
+                                    status: parts.status.as_u16(),
                                     headers: headers_vec,
-                                    body: resp.body().clone(),
-                                    etag: resp
-                                        .headers()
+                                    body: collected.clone(),
+                                    etag: parts
+                                        .headers
                                         .get(header::ETAG)
                                         .and_then(|v| v.to_str().ok())
                                         .map(str::to_owned),
-                                    last_modified: resp
-                                        .headers()
+                                    last_modified: parts
+                                        .headers
                                         .get(header::LAST_MODIFIED)
                                         .and_then(|v| v.to_str().ok())
                                         .map(str::to_owned),
@@ -965,11 +1289,12 @@ async fn execute_reverse_proxy(
                                 });
                             }
                             drop(lock_owner);
-                            resp.headers_mut().insert(
+                            let mut out = Response::from_parts(parts, full_body(collected));
+                            out.headers_mut().insert(
                                 HeaderName::from_static("x-cache-status"),
                                 HeaderValue::from_static(ctx.cache_status.unwrap_or("MISS")),
                             );
-                            return resp;
+                            return out;
                         }
                         Err(err_status) => {
                             drop(lock_owner);
@@ -988,7 +1313,7 @@ async fn execute_reverse_proxy(
         }
     }
 
-    match forward_to_upstream_with_retries(state, loc, &target, ctx, body, meta).await {
+    match forward_to_upstream_with_retries(state, loc, &target, ctx, &body_bytes, meta).await {
         Ok(mut resp) => {
             if let Some(cs) = ctx.cache_status
                 && let Ok(hv) = HeaderValue::from_str(cs)
@@ -1017,7 +1342,7 @@ fn should_serve_stale(err_status: StatusCode, allow_list: &[String]) -> bool {
     false
 }
 
-fn build_response_from_cache(cached: &CachedResponse, label: &'static str) -> Response<Bytes> {
+fn build_response_from_cache(cached: &CachedResponse, label: &'static str) -> Response<ServuBody> {
     let mut builder =
         Response::builder().status(StatusCode::from_u16(cached.status).unwrap_or(StatusCode::OK));
     for (k, v) in &cached.headers {
@@ -1032,7 +1357,9 @@ fn build_response_from_cache(cached: &CachedResponse, label: &'static str) -> Re
         HeaderName::from_static("x-cache-status"),
         HeaderValue::from_static(label),
     );
-    builder.body(cached.body.clone()).expect("cached response")
+    builder
+        .body(full_body(cached.body.clone()))
+        .expect("cached response")
 }
 
 async fn forward_to_upstream_with_retries(
@@ -1042,21 +1369,20 @@ async fn forward_to_upstream_with_retries(
     ctx: &mut RequestContext,
     body: &Bytes,
     meta: &mut IncomingMeta,
-) -> std::result::Result<Response<Bytes>, StatusCode> {
+) -> std::result::Result<Response<ServuBody>, StatusCode> {
     let upstream_path_and_query = build_upstream_uri(loc, target, &ctx.uri);
     let cluster_opt = state.upstreams.get_http(&target.cluster_or_host);
 
-    // Direct single-host `proxy_pass http://127.0.0.1:9000` (not referencing a named `upstream {}`)
     let Some(cluster) = cluster_opt else {
         let t0 = Instant::now();
-        return match send_single_backend_request(
+        return match send_streaming_backend_request(
             state,
             loc,
             target,
             &target.cluster_or_host,
             &upstream_path_and_query,
             ctx,
-            body,
+            full_body(body.clone()),
             meta.client_upgrade.take(),
         )
         .await
@@ -1071,7 +1397,6 @@ async fn forward_to_upstream_with_retries(
         };
     };
 
-    // Named `upstream` cluster with Load Balancing, Sticky Affinity, Retries, and Envoy Hedging!
     let sticky_token = extract_sticky_token(&cluster, ctx);
     let hash_key = match &cluster.method {
         servu_config::LoadBalanceMethod::Hash { key_template, .. } => {
@@ -1082,7 +1407,6 @@ async fn forward_to_upstream_with_retries(
 
     let is_upgrade = is_websocket_upgrade(&ctx.headers);
 
-    // Envoy Hedged Requests (`hedged_requests on;`) for idempotent non-upgrade requests
     if loc.hedged_requests && !is_upgrade && matches!(ctx.method, Method::GET | Method::HEAD) {
         return execute_hedged_cluster_request(
             state,
@@ -1113,7 +1437,6 @@ async fn forward_to_upstream_with_retries(
             if !cluster.try_acquire_retry_slot() {
                 break;
             }
-            // Jittered exponential backoff (`retry_backoff_base` .. `retry_backoff_max`)
             let base_ms = loc.retry_backoff_base.as_millis() as u64;
             if base_ms > 0 {
                 let cap_ms = loc.retry_backoff_max.as_millis().max(u128::from(base_ms)) as u64;
@@ -1157,14 +1480,14 @@ async fn forward_to_upstream_with_retries(
             None
         };
 
-        let result = send_single_backend_request(
+        let result = send_streaming_backend_request(
             state,
             loc,
             target,
             &peer_addr,
             &upstream_path_and_query,
             ctx,
-            body,
+            full_body(body.clone()),
             upgrade_handle,
         )
         .await;
@@ -1177,12 +1500,13 @@ async fn forward_to_upstream_with_retries(
         match result {
             Ok(mut resp) => {
                 let code = resp.status().as_u16();
+                let resp_len = resp.body().size_hint().exact().unwrap_or(0);
                 cluster.record_outcome(
                     &lease.peer,
                     Some(code),
                     elapsed,
                     body.len() as u64,
-                    resp.body().len() as u64,
+                    resp_len,
                     false,
                 );
                 ctx.upstream_addr = Some(peer_addr);
@@ -1227,7 +1551,7 @@ async fn execute_hedged_cluster_request(
     hash_key: Option<&str>,
     ctx: &mut RequestContext,
     body: &Bytes,
-) -> std::result::Result<Response<Bytes>, StatusCode> {
+) -> std::result::Result<Response<ServuBody>, StatusCode> {
     let lease1 = cluster
         .acquire_peer(SelectionInput {
             client_ip: Some(ctx.remote_addr.ip()),
@@ -1250,14 +1574,14 @@ async fn execute_hedged_cluster_request(
     let peer1_addr = lease1.peer.address.clone();
 
     let mut primary_fut = Box::pin(async move {
-        let res = send_single_backend_request(
+        let res = send_streaming_backend_request(
             &state1,
             &loc1,
             &target1,
             &peer1_addr,
             &pq1,
             &ctx1,
-            &body1,
+            full_body(body1),
             None,
         )
         .await;
@@ -1269,7 +1593,7 @@ async fn execute_hedged_cluster_request(
             let elapsed = t0.elapsed();
             match res1 {
                 Ok(resp) => {
-                    cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), elapsed, body.len() as u64, resp.body().len() as u64, false);
+                    cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), elapsed, body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
                     ctx.upstream_addr = Some(l1.peer.address.clone());
                     ctx.upstream_status = Some(resp.status().as_u16());
                     ctx.upstream_response_time_secs = Some(elapsed.as_secs_f64());
@@ -1284,8 +1608,8 @@ async fn execute_hedged_cluster_request(
                         excluded_peer_ids: &excluded,
                     }).await {
                         let t2 = Instant::now();
-                        if let Ok(resp2) = send_single_backend_request(state, loc, target, &l2.peer.address, upstream_pq, ctx, body, None).await {
-                            cluster.record_outcome(&l2.peer, Some(resp2.status().as_u16()), t2.elapsed(), body.len() as u64, resp2.body().len() as u64, false);
+                        if let Ok(resp2) = send_streaming_backend_request(state, loc, target, &l2.peer.address, upstream_pq, ctx, full_body(body.clone()), None).await {
+                            cluster.record_outcome(&l2.peer, Some(resp2.status().as_u16()), t2.elapsed(), body.len() as u64, resp2.body().size_hint().exact().unwrap_or(0), false);
                             ctx.upstream_addr = Some(l2.peer.address.clone());
                             ctx.upstream_status = Some(resp2.status().as_u16());
                             ctx.upstream_response_time_secs = Some(t2.elapsed().as_secs_f64());
@@ -1299,7 +1623,6 @@ async fn execute_hedged_cluster_request(
         _ = tokio::time::sleep(loc.hedge_delay) => {}
     }
 
-    // Primary exceeded `hedge_delay`: race primary against speculative hedge peer!
     let Ok(lease2) = cluster
         .acquire_peer(SelectionInput {
             client_ip: Some(ctx.remote_addr.ip()),
@@ -1317,7 +1640,7 @@ async fn execute_hedged_cluster_request(
                     Some(resp.status().as_u16()),
                     t0.elapsed(),
                     body.len() as u64,
-                    resp.body().len() as u64,
+                    resp.body().size_hint().exact().unwrap_or(0),
                     false,
                 );
                 ctx.upstream_addr = Some(l1.peer.address.clone());
@@ -1339,14 +1662,14 @@ async fn execute_hedged_cluster_request(
     let peer2_addr = lease2.peer.address.clone();
 
     let mut hedge_fut = Box::pin(async move {
-        let res = send_single_backend_request(
+        let res = send_streaming_backend_request(
             &state2,
             &loc2,
             &target2,
             &peer2_addr,
             &pq2,
             &ctx2,
-            &body2,
+            full_body(body2),
             None,
         )
         .await;
@@ -1356,7 +1679,7 @@ async fn execute_hedged_cluster_request(
     tokio::select! {
         (res1, l1) = &mut primary_fut => {
             if let Ok(resp) = res1 {
-                cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().len() as u64, false);
+                cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
                 ctx.upstream_addr = Some(l1.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
@@ -1364,7 +1687,7 @@ async fn execute_hedged_cluster_request(
             } else {
                 let (res2, l2) = hedge_fut.await;
                 let resp = res2?;
-                cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().len() as u64, false);
+                cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
                 ctx.upstream_addr = Some(l2.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t_hedge.elapsed().as_secs_f64());
@@ -1373,7 +1696,7 @@ async fn execute_hedged_cluster_request(
         }
         (res2, l2) = &mut hedge_fut => {
             if let Ok(mut resp) = res2 {
-                cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().len() as u64, false);
+                cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
                 resp.headers_mut().insert(
                     HeaderName::from_static("x-envoy-hedged"),
                     HeaderValue::from_static("true"),
@@ -1385,7 +1708,7 @@ async fn execute_hedged_cluster_request(
             } else {
                 let (res1, l1) = primary_fut.await;
                 let resp = res1?;
-                cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().len() as u64, false);
+                cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
                 ctx.upstream_addr = Some(l1.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
@@ -1395,17 +1718,19 @@ async fn execute_hedged_cluster_request(
     }
 }
 
+/// Send a streaming HTTP/1.1, HTTP/2 (gRPC), HTTPS, WebSocket, or PROXY-protocol request
+/// to a single upstream backend peer and return a streaming `Response<ServuBody>`.
 #[allow(clippy::too_many_arguments)]
-async fn send_single_backend_request(
+async fn send_streaming_backend_request(
     state: &Arc<ProxyRuntimeState>,
     loc: &LocationConfig,
     target: &ParsedPassTarget,
     peer_addr: &str,
     upstream_pq: &str,
     ctx: &RequestContext,
-    body: &Bytes,
+    body: ServuBody,
     client_upgrade: Option<OnUpgrade>,
-) -> std::result::Result<Response<Bytes>, StatusCode> {
+) -> std::result::Result<Response<ServuBody>, StatusCode> {
     let want_h2 = target.force_http2 || loc.proxy_http_version == "2";
     let want_upgrade = client_upgrade.is_some() && is_websocket_upgrade(&ctx.headers);
     let use_fast_http1_pool = !target.is_tls
@@ -1421,7 +1746,7 @@ async fn send_single_backend_request(
         let mut req = Request::builder()
             .method(ctx.method.clone())
             .uri(uri)
-            .body(Full::new(body.clone()))
+            .body(body)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         *req.headers_mut() = out_headers;
 
@@ -1431,18 +1756,11 @@ async fn send_single_backend_request(
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
         let (parts, incoming_body) = resp.into_parts();
-        let collected = tokio::time::timeout(loc.proxy_read_timeout, incoming_body.collect())
-            .await
-            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-        let mut out_resp = Response::from_parts(parts, collected.to_bytes());
+        let mut out_resp = Response::from_parts(parts, incoming_to_servu_body(incoming_body));
         strip_hidden_upstream_headers(loc, &mut out_resp);
         return Ok(out_resp);
     }
 
-    // Dedicated transport path: supports HTTPS (`rustls`), HTTP/2 (`grpc_pass` / h2c),
-    // outbound PROXY protocol v1/v2, and WebSocket `101 Switching Protocols` bidirectional upgrades!
     let tcp = tokio::time::timeout(loc.proxy_connect_timeout, TcpStream::connect(peer_addr))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
@@ -1495,7 +1813,7 @@ async fn send_single_backend_request(
                 ctx.method.clone(),
                 &format!("https://{peer_addr}{upstream_pq}"),
                 out_headers,
-                body.clone(),
+                body,
                 loc,
             )
             .await;
@@ -1505,7 +1823,7 @@ async fn send_single_backend_request(
             ctx.method.clone(),
             upstream_pq,
             out_headers,
-            body.clone(),
+            body,
             loc,
             client_upgrade,
         )
@@ -1519,7 +1837,7 @@ async fn send_single_backend_request(
             ctx.method.clone(),
             &format!("http://{peer_addr}{upstream_pq}"),
             out_headers,
-            body.clone(),
+            body,
             loc,
         )
         .await
@@ -1529,7 +1847,7 @@ async fn send_single_backend_request(
             ctx.method.clone(),
             upstream_pq,
             out_headers,
-            body.clone(),
+            body,
             loc,
             client_upgrade,
         )
@@ -1542,10 +1860,10 @@ async fn drive_h1_upstream<S>(
     method: Method,
     upstream_pq: &str,
     headers: HeaderMap,
-    body: Bytes,
+    body: ServuBody,
     loc: &LocationConfig,
     client_upgrade: Option<OnUpgrade>,
-) -> std::result::Result<Response<Bytes>, StatusCode>
+) -> std::result::Result<Response<ServuBody>, StatusCode>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1561,7 +1879,7 @@ where
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
-        .body(Full::new(body))
+        .body(body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     *req.headers_mut() = headers;
 
@@ -1570,7 +1888,6 @@ where
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
-    // WebSocket / HTTP `101 Switching Protocols` bidirectional zero-copy tunnel!
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(client_up) = client_upgrade
     {
@@ -1583,16 +1900,11 @@ where
             }
         });
         let (parts, _) = resp.into_parts();
-        return Ok(Response::from_parts(parts, Bytes::new()));
+        return Ok(Response::from_parts(parts, empty_body()));
     }
 
     let (parts, incoming) = resp.into_parts();
-    let collected = tokio::time::timeout(loc.proxy_read_timeout, incoming.collect())
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-    let mut out_resp = Response::from_parts(parts, collected.to_bytes());
+    let mut out_resp = Response::from_parts(parts, incoming_to_servu_body(incoming));
     strip_hidden_upstream_headers(loc, &mut out_resp);
     Ok(out_resp)
 }
@@ -1602,9 +1914,9 @@ async fn drive_h2_upstream<S>(
     method: Method,
     full_uri: &str,
     headers: HeaderMap,
-    body: Bytes,
+    body: ServuBody,
     loc: &LocationConfig,
-) -> std::result::Result<Response<Bytes>, StatusCode>
+) -> std::result::Result<Response<ServuBody>, StatusCode>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1622,7 +1934,7 @@ where
         .method(method)
         .uri(uri)
         .version(Version::HTTP_2)
-        .body(Full::new(body))
+        .body(body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     *req.headers_mut() = headers;
 
@@ -1631,22 +1943,79 @@ where
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
-    let (mut parts, incoming) = resp.into_parts();
-    let collected = tokio::time::timeout(loc.proxy_read_timeout, incoming.collect())
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let (parts, incoming) = resp.into_parts();
+    let mut out_resp = Response::from_parts(parts, incoming_to_servu_body(incoming));
+    strip_hidden_upstream_headers(loc, &mut out_resp);
+    Ok(out_resp)
+}
 
-    // Preserve HTTP/2 / gRPC trailers (e.g. `grpc-status`, `grpc-message`)
-    if let Some(trailers) = collected.trailers() {
-        for (k, v) in trailers {
-            parts.headers.append(k.clone(), v.clone());
+/// Apply NGINX `sub_filter` replacements to matching text/HTML responses.
+async fn maybe_apply_sub_filters(
+    loc: &LocationConfig,
+    ctx: &RequestContext,
+    resp: Response<ServuBody>,
+) -> Response<ServuBody> {
+    if loc.sub_filters.is_empty() {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    let type_ok = loc
+        .sub_filter_types
+        .iter()
+        .any(|t| t == "*" || t.eq_ignore_ascii_case(mime));
+    if !type_ok {
+        return resp;
+    }
+    if let Some(exact) = resp.body().size_hint().exact()
+        && exact > MAX_TRANSFORM_BUFFER_BYTES
+    {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = collect_body_bytes(body).await else {
+        return Response::from_parts(parts, empty_body());
+    };
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut modified = false;
+
+    for (search_tmpl, rep_tmpl) in &loc.sub_filters {
+        let needle = ctx.interpolate(search_tmpl);
+        if needle.is_empty() {
+            continue;
+        }
+        let replacement = ctx.interpolate(rep_tmpl);
+        if text.contains(&needle) {
+            if loc.sub_filter_once {
+                text = text.replacen(&needle, &replacement, 1);
+            } else {
+                text = text.replace(&needle, &replacement);
+            }
+            modified = true;
         }
     }
 
-    let mut out_resp = Response::from_parts(parts, collected.to_bytes());
-    strip_hidden_upstream_headers(loc, &mut out_resp);
-    Ok(out_resp)
+    if modified {
+        let new_bytes = Bytes::from(text);
+        if let Ok(hv) = HeaderValue::from_str(&new_bytes.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, hv);
+        }
+        parts.headers.remove(header::ETAG);
+        if !loc.sub_filter_last_modified {
+            parts.headers.remove(header::LAST_MODIFIED);
+        }
+        Response::from_parts(parts, full_body(new_bytes))
+    } else {
+        Response::from_parts(parts, full_body(bytes))
+    }
 }
 
 fn build_outbound_headers(
@@ -1673,7 +2042,6 @@ fn build_outbound_headers(
         }
     }
 
-    // Standard reverse proxy forwarding & Envoy W3C/B3 distributed tracing headers
     if state.config.http.option_forwardfor {
         let client_ip = ctx.remote_addr.ip().to_string();
         let xff = match hdrs.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
@@ -1721,14 +2089,12 @@ fn build_outbound_headers(
         }
     }
 
-    // Default `Host` to `$proxy_host` unless overridden by `proxy_set_header Host ...`
     if !hdrs.contains_key(header::HOST)
         && let Ok(hv) = HeaderValue::from_str(peer_addr)
     {
         hdrs.insert(header::HOST, hv);
     }
 
-    // Apply user `proxy_set_header` directives (empty value removes the header, matching NGINX!)
     for (name, tmpl) in &loc.proxy_set_headers {
         let rendered = ctx.interpolate(tmpl);
         if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
@@ -1743,7 +2109,7 @@ fn build_outbound_headers(
     hdrs
 }
 
-fn strip_hidden_upstream_headers(loc: &LocationConfig, resp: &mut Response<Bytes>) {
+fn strip_hidden_upstream_headers(loc: &LocationConfig, resp: &mut Response<ServuBody>) {
     for h in &loc.proxy_hide_headers {
         if !loc
             .proxy_pass_headers
@@ -1856,7 +2222,7 @@ async fn dispatch_shadow_mirror(
         target.cluster_or_host
     };
 
-    if let Ok(hv) = HeaderValue::from_str(&format!("{}-shadow", host)) {
+    if let Ok(hv) = HeaderValue::from_str(&format!("{host}-shadow")) {
         headers.insert(header::HOST, hv);
     }
     let url = format!("http://{host}{path_and_query}");
@@ -1864,14 +2230,17 @@ async fn dispatch_shadow_mirror(
         && let Ok(mut req) = Request::builder()
             .method(method)
             .uri(uri)
-            .body(Full::new(body))
+            .body(full_body(body))
     {
         *req.headers_mut() = headers;
         let _ = tokio::time::timeout(Duration::from_secs(3), state.http_pool.request(req)).await;
     }
 }
 
-fn render_return_action(ret: &servu_config::ReturnAction, ctx: &RequestContext) -> Response<Bytes> {
+fn render_return_action(
+    ret: &servu_config::ReturnAction,
+    ctx: &RequestContext,
+) -> Response<ServuBody> {
     let status = StatusCode::from_u16(ret.status).unwrap_or(StatusCode::OK);
     let text = ret
         .body_or_url
@@ -1892,19 +2261,23 @@ fn render_return_action(ret: &servu_config::ReturnAction, ctx: &RequestContext) 
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, ct)
-        .body(Bytes::from(text))
+        .body(full_body(text))
         .expect("return response")
 }
 
-fn redirect_response(status: StatusCode, location_url: &str) -> Response<Bytes> {
+fn redirect_response(status: StatusCode, location_url: &str) -> Response<ServuBody> {
     Response::builder()
         .status(status)
         .header(header::LOCATION, location_url)
-        .body(Bytes::new())
+        .body(empty_body())
         .expect("redirect")
 }
 
-fn apply_location_headers(loc: &LocationConfig, ctx: &RequestContext, resp: &mut Response<Bytes>) {
+fn apply_location_headers(
+    loc: &LocationConfig,
+    ctx: &RequestContext,
+    resp: &mut Response<ServuBody>,
+) {
     let code = resp.status().as_u16();
     let is_success_code = matches!(
         code,
@@ -1936,7 +2309,7 @@ fn finalize_common_headers(
     state: &ProxyRuntimeState,
     ctx: &RequestContext,
     advertise_h3_port: Option<u16>,
-    resp: &mut Response<Bytes>,
+    resp: &mut Response<ServuBody>,
 ) {
     let server_val = match &state.config.http.server_tokens {
         ServerTokens::On => Some(format!("servu/{}", env!("CARGO_PKG_VERSION"))),
@@ -1972,27 +2345,24 @@ fn finalize_common_headers(
     }
 }
 
-fn maybe_gzip_compress(
+async fn maybe_gzip_compress(
     state: &ProxyRuntimeState,
     req_headers: &HeaderMap,
     method: &Method,
-    resp: &mut Response<Bytes>,
-) {
+    resp: Response<ServuBody>,
+) -> Response<ServuBody> {
     if !state.config.http.gzip || *method == Method::HEAD {
-        return;
-    }
-    if resp.body().len() < state.config.http.gzip_min_length {
-        return;
+        return resp;
     }
     if resp.headers().contains_key(header::CONTENT_ENCODING) {
-        return;
+        return resp;
     }
     let accepts_gzip = req_headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ae| ae.contains("gzip"));
     if !accepts_gzip {
-        return;
+        return resp;
     }
 
     let ct = resp
@@ -2008,27 +2378,50 @@ fn maybe_gzip_compress(
         .iter()
         .any(|t| t == "*" || t.eq_ignore_ascii_case(mime_base));
     if !matches_type {
-        return;
+        return resp;
+    }
+
+    // Never buffer large downloads (> 2 MiB) just to gzip them; keep them streaming!
+    let known = resp.body().size_hint().exact();
+    if let Some(sz) = known {
+        if sz < state.config.http.gzip_min_length as u64 || sz > MAX_TRANSFORM_BUFFER_BYTES {
+            return resp;
+        }
+    } else {
+        // Unknown-length streaming responses stay streaming!
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw_bytes) = collect_body_bytes(body).await else {
+        return Response::from_parts(parts, empty_body());
+    };
+    if raw_bytes.len() < state.config.http.gzip_min_length {
+        return Response::from_parts(parts, full_body(raw_bytes));
     }
 
     let level = Compression::new(state.config.http.gzip_comp_level);
-    let mut encoder = GzEncoder::new(Vec::with_capacity(resp.body().len() / 2), level);
-    if encoder.write_all(resp.body()).is_ok()
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 2), level);
+    if encoder.write_all(&raw_bytes).is_ok()
         && let Ok(compressed) = encoder.finish()
-        && compressed.len() < resp.body().len()
+        && compressed.len() < raw_bytes.len()
     {
         let len = compressed.len();
-        *resp.body_mut() = Bytes::from(compressed);
-        resp.headers_mut()
+        parts
+            .headers
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-            resp.headers_mut().insert(header::CONTENT_LENGTH, hv);
+            parts.headers.insert(header::CONTENT_LENGTH, hv);
         }
         if state.config.http.gzip_vary {
-            resp.headers_mut()
+            parts
+                .headers
                 .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         }
+        return Response::from_parts(parts, full_body(compressed));
     }
+
+    Response::from_parts(parts, full_body(raw_bytes))
 }
 
 fn update_ctx_uri(ctx: &mut RequestContext, new_target: &str) {
@@ -2067,7 +2460,7 @@ fn collapse_slashes(path: &str) -> String {
     out
 }
 
-pub fn build_error_page(status: StatusCode, tokens: &ServerTokens) -> Response<Bytes> {
+pub fn build_error_page(status: StatusCode, tokens: &ServerTokens) -> Response<ServuBody> {
     let footer = match tokens {
         ServerTokens::On | ServerTokens::Build => format!("servu/{}", env!("CARGO_PKG_VERSION")),
         ServerTokens::Off => "servu".into(),
@@ -2079,6 +2472,6 @@ pub fn build_error_page(status: StatusCode, tokens: &ServerTokens) -> Response<B
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(Bytes::from(html))
+        .body(full_body(html))
         .expect("error page")
 }

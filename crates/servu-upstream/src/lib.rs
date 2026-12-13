@@ -40,6 +40,27 @@ impl UpstreamManager {
         Arc::new(mgr)
     }
 
+    /// Rebuild upstream clusters on `SIGHUP` reload while preserving accumulated peer
+    /// telemetry counters (`requests`, `bytes`, `responses`, `ewma`, `fails`, `hc_*`, `outlier_*`).
+    pub fn reload_from_configs(
+        prev: &Self,
+        http_upstreams: &HashMap<String, UpstreamConfig>,
+        stream_upstreams: &HashMap<String, UpstreamConfig>,
+    ) -> Arc<Self> {
+        let next = Self::from_configs(http_upstreams, stream_upstreams);
+        for entry in next.http_clusters.iter() {
+            if let Some(old_cluster) = prev.get_http(entry.key()) {
+                carry_over_cluster_stats(&old_cluster, entry.value());
+            }
+        }
+        for entry in next.stream_clusters.iter() {
+            if let Some(old_cluster) = prev.get_stream(entry.key()) {
+                carry_over_cluster_stats(&old_cluster, entry.value());
+            }
+        }
+        next
+    }
+
     #[inline]
     pub fn get_http(&self, name: &str) -> Option<Arc<UpstreamCluster>> {
         self.http_clusters.get(name).map(|c| Arc::clone(c.value()))
@@ -50,6 +71,16 @@ impl UpstreamManager {
         self.stream_clusters
             .get(name)
             .map(|c| Arc::clone(c.value()))
+    }
+}
+
+fn carry_over_cluster_stats(old: &UpstreamCluster, new: &UpstreamCluster) {
+    let old_peers = old.peers_snapshot_list();
+    let new_peers = new.peers_snapshot_list();
+    for np in &new_peers {
+        if let Some(op) = old_peers.iter().find(|p| p.address == np.address) {
+            np.copy_counters_from(op);
+        }
     }
 }
 

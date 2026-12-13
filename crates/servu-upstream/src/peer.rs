@@ -129,6 +129,82 @@ impl UpstreamPeer {
         }
     }
 
+    /// Carry over accumulated lifetime counters from a previous peer instance across `SIGHUP` reload.
+    pub fn copy_counters_from(&self, prev: &Self) {
+        self.selected_total.store(
+            prev.selected_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.sent_bytes
+            .store(prev.sent_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.received_bytes.store(
+            prev.received_bytes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_1xx.store(
+            prev.responses_1xx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_2xx.store(
+            prev.responses_2xx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_3xx.store(
+            prev.responses_3xx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_4xx.store(
+            prev.responses_4xx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_5xx.store(
+            prev.responses_5xx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.responses_total.store(
+            prev.responses_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.ewma_latency_us.store(
+            prev.ewma_latency_us.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.last_header_time_us.store(
+            prev.last_header_time_us.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.last_response_time_us.store(
+            prev.last_response_time_us.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.fails_total
+            .store(prev.fails_total.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.unavail_total.store(
+            prev.unavail_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.downtime_accum_ms.store(
+            prev.downtime_accum_ms.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.hc_checks_total.store(
+            prev.hc_checks_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.hc_fails_total.store(
+            prev.hc_fails_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.hc_unhealthy_transitions.store(
+            prev.hc_unhealthy_transitions.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.outlier_ejections_total.store(
+            prev.outlier_ejections_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Export peer back into `UpstreamServerConfig` for Angie/NGINX+ `state` persistence.
     pub fn to_server_config(&self) -> UpstreamServerConfig {
         UpstreamServerConfig {
