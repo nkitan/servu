@@ -108,7 +108,7 @@ impl CompiledVirtualServer {
         }
 
         // Longest prefix first for immediate first-hit longest-prefix matching!
-        prefix_locations.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        prefix_locations.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         Self {
             config: cfg.clone(),
@@ -123,7 +123,11 @@ impl CompiledVirtualServer {
 
     /// Match a URI path following NGINX's exact 5-step location precedence algorithm.
     #[inline]
-    pub fn match_location(&self, uri_path: &str, allow_internal: bool) -> Option<&CompiledLocation> {
+    pub fn match_location(
+        &self,
+        uri_path: &str,
+        allow_internal: bool,
+    ) -> Option<&CompiledLocation> {
         // 1. Exact `location = /path`
         if let Some(&idx) = self.exact_locations.get(uri_path) {
             let loc = &self.locations[idx];
@@ -298,10 +302,10 @@ impl CompiledHttpRouter {
         for table in by_port.values_mut() {
             table
                 .leading_wildcards
-                .sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                .sort_by_key(|a| std::cmp::Reverse(a.0.len()));
             table
                 .trailing_wildcards
-                .sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                .sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         }
 
         let maps = http.maps.iter().map(compile_single_map).collect();
@@ -317,12 +321,17 @@ impl CompiledHttpRouter {
     }
 
     #[inline]
-    pub fn select_vhost(&self, local_port: u16, host_header: &str) -> Option<&CompiledVirtualServer> {
+    pub fn select_vhost(
+        &self,
+        local_port: u16,
+        host_header: &str,
+    ) -> Option<&CompiledVirtualServer> {
         if let Some(table) = self.by_port.get(&local_port) {
             let idx = table.resolve(host_header);
             return self.servers.get(idx);
         }
-        self.fallback_server_idx.and_then(|idx| self.servers.get(idx))
+        self.fallback_server_idx
+            .and_then(|idx| self.servers.get(idx))
     }
 
     /// Evaluate `geo`, `map`, and `split_clients` blocks into `ctx.custom_vars`.
@@ -331,7 +340,10 @@ impl CompiledHttpRouter {
             let ip_opt: Option<IpAddr> = if geo.source_var == "$remote_addr" {
                 Some(normalize_ip(ctx.remote_addr.ip()))
             } else {
-                ctx.interpolate(&geo.source_var).parse::<IpAddr>().ok().map(normalize_ip)
+                ctx.interpolate(&geo.source_var)
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(normalize_ip)
             };
             let mut matched = None;
             if let Some(ip) = ip_opt {
@@ -414,7 +426,11 @@ fn compile_single_map(cfg: &MapConfig) -> CompiledMap {
 }
 
 /// Apply NGINX `rewrite` regex replacement supporting `$1..$9` capture groups and `$var` context interpolation.
-pub fn apply_rewrite(rule: &CompiledRewrite, current_path: &str, ctx: &RequestContext) -> Option<String> {
+pub fn apply_rewrite(
+    rule: &CompiledRewrite,
+    current_path: &str,
+    ctx: &RequestContext,
+) -> Option<String> {
     let caps = rule.regex.captures(current_path)?;
     let mut replaced = rule.replacement.clone();
     for idx in (1..caps.len()).rev() {

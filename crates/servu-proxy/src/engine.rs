@@ -200,7 +200,10 @@ pub async fn process_http_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let Some(vhost) = state.router.select_vhost(meta.local_addr.port(), host_header) else {
+    let Some(vhost) = state
+        .router
+        .select_vhost(meta.local_addr.port(), host_header)
+    else {
         state
             .telemetry
             .global
@@ -299,16 +302,8 @@ pub async fn process_http_request(
             .or_else(|| vhost.match_location(err_target, true))
         {
             let orig_status = response.status();
-            let mut fallback_resp = execute_location(
-                &state,
-                vhost,
-                named_loc,
-                &mut ctx,
-                &body,
-                &mut meta,
-                1,
-            )
-            .await;
+            let mut fallback_resp =
+                execute_location(&state, vhost, named_loc, &mut ctx, &body, &mut meta, 1).await;
             if !err_target.starts_with('@') {
                 *fallback_resp.status_mut() = orig_status;
             }
@@ -559,9 +554,7 @@ fn execute_location<'a>(
         }
 
         // 5. HTTP Basic Auth (`auth_basic`)
-        if let (Some(realm), Some(user_file)) =
-            (&cfg.auth_basic_realm, &cfg.auth_basic_user_file)
-        {
+        if let (Some(realm), Some(user_file)) = (&cfg.auth_basic_realm, &cfg.auth_basic_user_file) {
             let auth_hdr = ctx
                 .headers
                 .get(header::AUTHORIZATION)
@@ -569,10 +562,7 @@ fn execute_location<'a>(
             if !verify_basic_auth(auth_hdr, user_file) {
                 return Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
-                    .header(
-                        header::WWW_AUTHENTICATE,
-                        format!("Basic realm=\"{realm}\""),
-                    )
+                    .header(header::WWW_AUTHENTICATE, format!("Basic realm=\"{realm}\""))
                     .body(Bytes::from_static(b"401 Authorization Required\n"))
                     .expect("401 basic");
             }
@@ -583,10 +573,12 @@ fn execute_location<'a>(
             let secret_bytes = if let Some(ref s) = cfg.auth_jwt_secret {
                 Some(s.as_bytes().to_vec())
             } else if let Some(ref kf) = cfg.auth_jwt_key_file {
-                std::fs::read(kf).map(|v| {
-                    let trimmed = String::from_utf8_lossy(&v).trim().to_owned();
-                    trimmed.into_bytes()
-                }).ok()
+                std::fs::read(kf)
+                    .map(|v| {
+                        let trimmed = String::from_utf8_lossy(&v).trim().to_owned();
+                        trimmed.into_bytes()
+                    })
+                    .ok()
             } else {
                 None
             };
@@ -690,8 +682,8 @@ fn execute_location<'a>(
                     .expect("health"),
                 SpecialHandler::Tarpit { delay, status } => {
                     tokio::time::sleep(*delay).await;
-                    let sc = StatusCode::from_u16(*status)
-                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                    let sc =
+                        StatusCode::from_u16(*status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
                     build_error_page(sc, &state.config.http.server_tokens)
                 }
             };
@@ -919,10 +911,9 @@ async fn execute_reverse_proxy(
                     } else {
                         "MISS"
                     });
-                    let upstream_resp = forward_to_upstream_with_retries(
-                        state, loc, &target, ctx, body, meta,
-                    )
-                    .await;
+                    let upstream_resp =
+                        forward_to_upstream_with_retries(state, loc, &target, ctx, body, meta)
+                            .await;
 
                     match upstream_resp {
                         Ok(mut resp) => {
@@ -1027,11 +1018,13 @@ fn should_serve_stale(err_status: StatusCode, allow_list: &[String]) -> bool {
 }
 
 fn build_response_from_cache(cached: &CachedResponse, label: &'static str) -> Response<Bytes> {
-    let mut builder = Response::builder().status(
-        StatusCode::from_u16(cached.status).unwrap_or(StatusCode::OK),
-    );
+    let mut builder =
+        Response::builder().status(StatusCode::from_u16(cached.status).unwrap_or(StatusCode::OK));
     for (k, v) in &cached.headers {
-        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
             builder = builder.header(hn, hv);
         }
     }
@@ -1090,10 +1083,7 @@ async fn forward_to_upstream_with_retries(
     let is_upgrade = is_websocket_upgrade(&ctx.headers);
 
     // Envoy Hedged Requests (`hedged_requests on;`) for idempotent non-upgrade requests
-    if loc.hedged_requests
-        && !is_upgrade
-        && matches!(ctx.method, Method::GET | Method::HEAD)
-    {
+    if loc.hedged_requests && !is_upgrade && matches!(ctx.method, Method::GET | Method::HEAD) {
         return execute_hedged_cluster_request(
             state,
             loc,
@@ -1199,7 +1189,9 @@ async fn forward_to_upstream_with_retries(
                 ctx.upstream_status = Some(code);
                 ctx.upstream_response_time_secs = Some(elapsed.as_secs_f64());
 
-                if attempt + 1 < max_tries && should_retry_status(code, &ctx.method, &loc.proxy_next_upstream) {
+                if attempt + 1 < max_tries
+                    && should_retry_status(code, &ctx.method, &loc.proxy_next_upstream)
+                {
                     last_err = resp.status();
                     continue;
                 }
@@ -1212,14 +1204,7 @@ async fn forward_to_upstream_with_retries(
                 return Ok(resp);
             }
             Err(err_sc) => {
-                cluster.record_outcome(
-                    &lease.peer,
-                    None,
-                    elapsed,
-                    body.len() as u64,
-                    0,
-                    true,
-                );
+                cluster.record_outcome(&lease.peer, None, elapsed, body.len() as u64, 0, true);
                 last_err = err_sc;
                 if !should_retry_transport(err_sc, &ctx.method, &loc.proxy_next_upstream) {
                     return Err(err_sc);
@@ -1266,7 +1251,14 @@ async fn execute_hedged_cluster_request(
 
     let mut primary_fut = Box::pin(async move {
         let res = send_single_backend_request(
-            &state1, &loc1, &target1, &peer1_addr, &pq1, &ctx1, &body1, None,
+            &state1,
+            &loc1,
+            &target1,
+            &peer1_addr,
+            &pq1,
+            &ctx1,
+            &body1,
+            None,
         )
         .await;
         (res, lease1)
@@ -1320,7 +1312,14 @@ async fn execute_hedged_cluster_request(
         let (res1, l1) = primary_fut.await;
         return match res1 {
             Ok(resp) => {
-                cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().len() as u64, false);
+                cluster.record_outcome(
+                    &l1.peer,
+                    Some(resp.status().as_u16()),
+                    t0.elapsed(),
+                    body.len() as u64,
+                    resp.body().len() as u64,
+                    false,
+                );
                 ctx.upstream_addr = Some(l1.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
@@ -1341,7 +1340,14 @@ async fn execute_hedged_cluster_request(
 
     let mut hedge_fut = Box::pin(async move {
         let res = send_single_backend_request(
-            &state2, &loc2, &target2, &peer2_addr, &pq2, &ctx2, &body2, None,
+            &state2,
+            &loc2,
+            &target2,
+            &peer2_addr,
+            &pq2,
+            &ctx2,
+            &body2,
+            None,
         )
         .await;
         (res, lease2)
@@ -1739,7 +1745,11 @@ fn build_outbound_headers(
 
 fn strip_hidden_upstream_headers(loc: &LocationConfig, resp: &mut Response<Bytes>) {
     for h in &loc.proxy_hide_headers {
-        if !loc.proxy_pass_headers.iter().any(|p| p.eq_ignore_ascii_case(h)) {
+        if !loc
+            .proxy_pass_headers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(h))
+        {
             resp.headers_mut().remove(h.as_str());
         }
     }
@@ -1894,11 +1904,7 @@ fn redirect_response(status: StatusCode, location_url: &str) -> Response<Bytes> 
         .expect("redirect")
 }
 
-fn apply_location_headers(
-    loc: &LocationConfig,
-    ctx: &RequestContext,
-    resp: &mut Response<Bytes>,
-) {
+fn apply_location_headers(loc: &LocationConfig, ctx: &RequestContext, resp: &mut Response<Bytes>) {
     let code = resp.status().as_u16();
     let is_success_code = matches!(
         code,
@@ -1962,9 +1968,7 @@ fn finalize_common_headers(
     if let Some(h3_port) = advertise_h3_port
         && let Ok(hv) = HeaderValue::from_str(&format!("h3=\":{h3_port}\"; ma=86400"))
     {
-        resp.headers_mut()
-            .entry(header::ALT_SVC)
-            .or_insert(hv);
+        resp.headers_mut().entry(header::ALT_SVC).or_insert(hv);
     }
 }
 

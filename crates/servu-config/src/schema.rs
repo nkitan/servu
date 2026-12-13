@@ -1044,10 +1044,7 @@ impl Default for LocationConfig {
             proxy_send_timeout: Duration::from_secs(60),
             proxy_read_timeout: Duration::from_secs(60),
             proxy_buffering: true,
-            proxy_next_upstream: vec![
-                "error".into(),
-                "timeout".into(),
-            ],
+            proxy_next_upstream: vec!["error".into(), "timeout".into()],
             proxy_next_upstream_tries: 3,
             proxy_next_upstream_timeout: Duration::ZERO,
             proxy_intercept_errors: false,

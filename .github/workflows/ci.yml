@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release
+      - name: Validate shipped config
+        run: |
+          cp -r etc/servu /tmp/servu-etc
+          grep -rl /etc/servu /tmp/servu-etc | xargs sed -i 's#/etc/servu#/tmp/servu-etc#g'
+          target/release/servu -t -c /tmp/servu-etc/servu.conf

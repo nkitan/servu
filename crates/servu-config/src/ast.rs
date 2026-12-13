@@ -201,7 +201,8 @@ pub fn load_and_expand(
     prefix_dir: Option<&Path>,
     global_override: Option<&str>,
 ) -> Result<ExpandedAst> {
-    let canonical_root = fs::canonicalize(root_conf_path).unwrap_or_else(|_| root_conf_path.to_path_buf());
+    let canonical_root =
+        fs::canonicalize(root_conf_path).unwrap_or_else(|_| root_conf_path.to_path_buf());
     let base_dir = match prefix_dir {
         Some(p) => p.to_path_buf(),
         None => canonical_root
@@ -342,13 +343,12 @@ fn expand_includes_in_list(
                     || pattern_str.contains('[');
 
                 if is_glob {
-                    let entries = glob::glob(&pattern_str).map_err(|e| {
-                        ServuError::ConfigDirective {
+                    let entries =
+                        glob::glob(&pattern_str).map_err(|e| ServuError::ConfigDirective {
                             file: (*dir.span.file).clone(),
                             line: dir.span.line,
                             message: format!("invalid include glob '{pattern_str}': {e}"),
-                        }
-                    })?;
+                        })?;
                     let mut paths: Vec<PathBuf> = Vec::new();
                     for entry in entries {
                         let p = entry.map_err(|e| {

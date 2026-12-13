@@ -58,20 +58,18 @@ pub fn spawn_http_listeners(
     let mut quic_specs: BTreeMap<SocketAddr, ListenConfig> = BTreeMap::new();
 
     for srv in &initial.config.http.servers {
-        let srv_h3_port = srv
-            .listens
-            .iter()
-            .find(|l| l.http3)
-            .map(|l| l.addr.port());
+        let srv_h3_port = srv.listens.iter().find(|l| l.http3).map(|l| l.addr.port());
 
         for l in &srv.listens {
             if l.http3 || l.udp {
                 quic_specs.entry(l.addr).or_insert_with(|| l.clone());
             } else {
-                let entry = tcp_specs.entry(l.addr).or_insert_with(|| MergedListenerSpec {
-                    listen: l.clone(),
-                    advertise_h3_port: srv_h3_port,
-                });
+                let entry = tcp_specs
+                    .entry(l.addr)
+                    .or_insert_with(|| MergedListenerSpec {
+                        listen: l.clone(),
+                        advertise_h3_port: srv_h3_port,
+                    });
                 entry.listen.ssl |= l.ssl;
                 entry.listen.http2 |= l.http2;
                 entry.listen.reuseport |= l.reuseport;
@@ -180,13 +178,13 @@ pub fn spawn_http_listeners(
             .map_err(|e| ServuError::Tls(format!("QUIC crypto config error: {e}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_bidi_streams(
-            initial.config.http.http3_max_concurrent_streams.into(),
-        );
+        transport
+            .max_concurrent_bidi_streams(initial.config.http.http3_max_concurrent_streams.into());
         server_cfg.transport_config(Arc::new(transport));
 
-        let endpoint = quinn::Endpoint::server(server_cfg, q_listen.addr)
-            .map_err(|e| ServuError::io(format!("binding QUIC/HTTP3 UDP '{}'", q_listen.addr), e))?;
+        let endpoint = quinn::Endpoint::server(server_cfg, q_listen.addr).map_err(|e| {
+            ServuError::io(format!("binding QUIC/HTTP3 UDP '{}'", q_listen.addr), e)
+        })?;
         let local_quic_addr = endpoint
             .local_addr()
             .map_err(|e| ServuError::io("reading QUIC local_addr", e))?;
@@ -318,13 +316,7 @@ async fn handle_tcp_connection(
         }
     } else {
         serve_hyper_stream(
-            prefixed,
-            peer_addr,
-            local_addr,
-            false,
-            None,
-            None,
-            state_swap,
+            prefixed, peer_addr, local_addr, false, None, None, state_swap,
         )
         .await;
     }
@@ -342,6 +334,7 @@ async fn serve_hyper_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_streams = state_swap.load().config.http.http2_max_concurrent_streams;
+    let body_limit = max_request_body(&state_swap.load().config);
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let state = state_swap.load_full();
         async move {
@@ -351,9 +344,21 @@ async fn serve_hyper_stream<S>(
                 None
             };
             let (parts, incoming) = req.into_parts();
-            let body_bytes = match incoming.collect().await {
+            let limit = body_limit;
+            let body_bytes = match http_body_util::Limited::new(incoming, limit)
+                .collect()
+                .await
+            {
                 Ok(col) => col.to_bytes(),
-                Err(_) => Bytes::new(),
+                Err(_) => {
+                    // Over `client_max_body_size` (or a broken stream): never buffer further.
+                    let (p, b) = engine::build_error_page(
+                        http::StatusCode::PAYLOAD_TOO_LARGE,
+                        &state.config.http.server_tokens,
+                    )
+                    .into_parts();
+                    return Ok::<_, Infallible>(Response::from_parts(p, Full::new(b)));
+                }
             };
 
             let resp = process_http_request(
@@ -403,8 +408,7 @@ async fn handle_http3_connection(
         .ssl_handshakes
         .fetch_add(1, Ordering::Relaxed);
 
-    let Ok(mut h3_conn) =
-        h3::server::Connection::new(h3_quinn::Connection::new(quinn_conn)).await
+    let Ok(mut h3_conn) = h3::server::Connection::new(h3_quinn::Connection::new(quinn_conn)).await
     else {
         return;
     };
@@ -416,7 +420,24 @@ async fn handle_http3_connection(
                 return;
             };
             let mut body_buf = BytesMut::new();
+            let limit = max_request_body(&state.config);
             while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                if body_buf.len() + chunk.remaining() > limit {
+                    let (p, b) = engine::build_error_page(
+                        http::StatusCode::PAYLOAD_TOO_LARGE,
+                        &state.config.http.server_tokens,
+                    )
+                    .into_parts();
+                    if stream
+                        .send_response(Response::from_parts(p, ()))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = stream.send_data(b).await;
+                        let _ = stream.finish().await;
+                    }
+                    return;
+                }
                 body_buf.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
             }
             let (parts, ()) = req.into_parts();
@@ -447,6 +468,28 @@ async fn handle_http3_connection(
                 let _ = stream.finish().await;
             }
         });
+    }
+}
+
+/// Largest request body any route may accept; bodies are capped while being read so a
+/// client cannot force unbounded buffering. `0` (unlimited in NGINX) maps to 1 GiB here.
+fn max_request_body(cfg: &servu_config::ServuConfig) -> usize {
+    const HARD_CAP: u64 = 1 << 30;
+    let mut max = cfg.http.client_max_body_size;
+    let mut unlimited = max == 0;
+    for srv in &cfg.http.servers {
+        for v in std::iter::once(srv.client_max_body_size)
+            .chain(srv.locations.iter().map(|l| l.client_max_body_size))
+            .flatten()
+        {
+            unlimited |= v == 0;
+            max = max.max(v);
+        }
+    }
+    if unlimited {
+        HARD_CAP as usize
+    } else {
+        max.min(HARD_CAP) as usize
     }
 }
 

@@ -16,7 +16,9 @@ pub struct ParsedProxyHeader {
 
 /// Attempt to parse a PROXY protocol v1 or v2 header from the beginning of `buf`.
 /// Returns `Ok(None)` if more bytes are needed, `Ok(Some(...))` on valid header, or `Err` on malformed data.
-pub fn parse_proxy_protocol(buf: &[u8]) -> std::result::Result<Option<ParsedProxyHeader>, &'static str> {
+pub fn parse_proxy_protocol(
+    buf: &[u8],
+) -> std::result::Result<Option<ParsedProxyHeader>, &'static str> {
     if buf.len() >= 12 && &buf[..12] == PP_V2_SIG {
         if buf.len() < 16 {
             return Ok(None);
@@ -44,8 +46,10 @@ pub fn parse_proxy_protocol(buf: &[u8]) -> std::result::Result<Option<ParsedProx
         match fam_proto & 0xF0 {
             0x10 if addr_slice.len() >= 12 => {
                 // AF_INET (IPv4)
-                let src_ip = Ipv4Addr::new(addr_slice[0], addr_slice[1], addr_slice[2], addr_slice[3]);
-                let dst_ip = Ipv4Addr::new(addr_slice[4], addr_slice[5], addr_slice[6], addr_slice[7]);
+                let src_ip =
+                    Ipv4Addr::new(addr_slice[0], addr_slice[1], addr_slice[2], addr_slice[3]);
+                let dst_ip =
+                    Ipv4Addr::new(addr_slice[4], addr_slice[5], addr_slice[6], addr_slice[7]);
                 let src_port = u16::from_be_bytes([addr_slice[8], addr_slice[9]]);
                 let dst_port = u16::from_be_bytes([addr_slice[10], addr_slice[11]]);
                 Ok(Some(ParsedProxyHeader {
@@ -63,8 +67,14 @@ pub fn parse_proxy_protocol(buf: &[u8]) -> std::result::Result<Option<ParsedProx
                 let src_port = u16::from_be_bytes([addr_slice[32], addr_slice[33]]);
                 let dst_port = u16::from_be_bytes([addr_slice[34], addr_slice[35]]);
                 Ok(Some(ParsedProxyHeader {
-                    client_addr: Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(src_oct)), src_port)),
-                    dest_addr: Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(dst_oct)), dst_port)),
+                    client_addr: Some(SocketAddr::new(
+                        IpAddr::V6(Ipv6Addr::from(src_oct)),
+                        src_port,
+                    )),
+                    dest_addr: Some(SocketAddr::new(
+                        IpAddr::V6(Ipv6Addr::from(dst_oct)),
+                        dst_port,
+                    )),
                     consumed: total_len,
                 }))
             }
@@ -104,9 +114,9 @@ pub fn parse_proxy_protocol(buf: &[u8]) -> std::result::Result<Option<ParsedProx
             dest_addr: Some(SocketAddr::new(dst_ip, dst_port)),
             consumed: lf_pos + 1,
         }))
-    } else if buf.len() < 6 && b"PROXY ".starts_with(buf) {
-        Ok(None)
-    } else if buf.len() < 12 && PP_V2_SIG.starts_with(buf) {
+    } else if (buf.len() < 6 && b"PROXY ".starts_with(buf))
+        || (buf.len() < 12 && PP_V2_SIG.starts_with(buf))
+    {
         Ok(None)
     } else {
         Err("missing expected PROXY protocol v1/v2 preamble")
@@ -176,6 +186,8 @@ fn servu_normalize(sa: SocketAddr) -> SocketAddr {
 fn to_v6(sa: SocketAddr) -> std::net::SocketAddrV6 {
     match sa {
         SocketAddr::V6(v6) => v6,
-        SocketAddr::V4(v4) => std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
+        SocketAddr::V4(v4) => {
+            std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
+        }
     }
 }

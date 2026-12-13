@@ -118,7 +118,10 @@ impl HttpZoneStats {
     pub fn snapshot(&self) -> HttpZoneSnapshot {
         let mut codes = std::collections::BTreeMap::new();
         for entry in self.status_codes.iter() {
-            codes.insert(entry.key().to_string(), entry.value().load(Ordering::Relaxed));
+            codes.insert(
+                entry.key().to_string(),
+                entry.value().load(Ordering::Relaxed),
+            );
         }
         HttpZoneSnapshot {
             processing: self.processing.load(Ordering::Relaxed),

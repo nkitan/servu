@@ -259,7 +259,11 @@ pub fn build_angie_status_tree(ctx: &ApiContext) -> Value {
 }
 
 /// Handle Angie `/status/...` requests with arbitrary JSON pointer path traversal.
-pub fn handle_angie_status(ctx: &ApiContext, location_prefix: &str, uri_path: &str) -> Response<Bytes> {
+pub fn handle_angie_status(
+    ctx: &ApiContext,
+    location_prefix: &str,
+    uri_path: &str,
+) -> Response<Bytes> {
     let root = build_angie_status_tree(ctx);
     let rel = uri_path
         .strip_prefix(location_prefix)
@@ -330,7 +334,11 @@ pub fn handle_nginx_plus_api(
         return json_response(StatusCode::OK, &json!([1, 2, 3, 4, 5, 6, 7, 8, 9]));
     };
 
-    if ver_str.parse::<u8>().ok().is_none_or(|v| !(1..=9).contains(&v)) {
+    if ver_str
+        .parse::<u8>()
+        .ok()
+        .is_none_or(|v| !(1..=9).contains(&v))
+    {
         return json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": { "status": 404, "text": "Unsupported API version", "code": "VersionNotFound" } }),
@@ -340,7 +348,15 @@ pub fn handle_nginx_plus_api(
     if rest.is_empty() {
         return json_response(
             StatusCode::OK,
-            &json!(["nginx", "servu", "processes", "connections", "ssl", "http", "stream"]),
+            &json!([
+                "nginx",
+                "servu",
+                "processes",
+                "connections",
+                "ssl",
+                "http",
+                "stream"
+            ]),
         );
     }
 
@@ -353,10 +369,7 @@ pub fn handle_nginx_plus_api(
 
     // Dynamic HTTP or Stream Upstream Servers CRUD:
     // /api/9/{http|stream}/upstreams/{cluster}/servers[/{id}]
-    if rest.len() >= 3
-        && (rest[0] == "http" || rest[0] == "stream")
-        && rest[1] == "upstreams"
-    {
+    if rest.len() >= 3 && (rest[0] == "http" || rest[0] == "stream") && rest[1] == "upstreams" {
         let is_http = rest[0] == "http";
         let cluster_name = rest[2];
         let cluster = if is_http {
@@ -417,12 +430,21 @@ fn handle_upstream_servers_crud(
             let snap = cluster.snapshot();
             if let Some(id_str) = id_seg {
                 let Ok(id) = id_str.parse::<u64>() else {
-                    return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidServerId" }));
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "InvalidServerId" }),
+                    );
                 };
                 if let Some(peer) = snap.peers.into_iter().find(|p| p.id == id) {
-                    json_response(StatusCode::OK, &serde_json::to_value(peer).unwrap_or(Value::Null))
+                    json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(peer).unwrap_or(Value::Null),
+                    )
                 } else {
-                    json_response(StatusCode::NOT_FOUND, &json!({ "error": "UpstreamServerNotFound" }))
+                    json_response(
+                        StatusCode::NOT_FOUND,
+                        &json!({ "error": "UpstreamServerNotFound" }),
+                    )
                 }
             } else {
                 json_response(
@@ -433,7 +455,10 @@ fn handle_upstream_servers_crud(
         }
         Method::POST if id_seg.is_none() => {
             let Ok(payload) = serde_json::from_slice::<AddServerPayload>(body) else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidJsonBody" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidJsonBody" }),
+                );
             };
             let created = cluster.add_dynamic_peer(payload.into_config());
             json_response(
@@ -443,13 +468,22 @@ fn handle_upstream_servers_crud(
         }
         Method::PATCH => {
             let Some(id_str) = id_seg else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "MissingServerId" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "MissingServerId" }),
+                );
             };
             let Ok(id) = id_str.parse::<u64>() else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidServerId" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidServerId" }),
+                );
             };
             let Ok(patch) = serde_json::from_slice::<PeerPatch>(body) else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidPatchJson" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidPatchJson" }),
+                );
             };
             match cluster.patch_dynamic_peer(id, patch) {
                 Ok(Some(updated)) => json_response(
@@ -460,18 +494,23 @@ fn handle_upstream_servers_crud(
                     StatusCode::NOT_FOUND,
                     &json!({ "error": "UpstreamServerNotFound" }),
                 ),
-                Err(e) => json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": e.to_string() }),
-                ),
+                Err(e) => {
+                    json_response(StatusCode::BAD_REQUEST, &json!({ "error": e.to_string() }))
+                }
             }
         }
         Method::DELETE => {
             let Some(id_str) = id_seg else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "MissingServerId" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "MissingServerId" }),
+                );
             };
             let Ok(id) = id_str.parse::<u64>() else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidServerId" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidServerId" }),
+                );
             };
             if cluster.remove_dynamic_peer(id) {
                 let snap = cluster.snapshot();
@@ -515,7 +554,10 @@ fn handle_keyvals_crud(
     match (*method).clone() {
         Method::GET => {
             let Some(z) = store.zones.get(zone) else {
-                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "KeyValZoneNotFound" }));
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "KeyValZoneNotFound" }),
+                );
             };
             let mut m = serde_json::Map::new();
             for kv in z.value().iter() {
@@ -525,7 +567,10 @@ fn handle_keyvals_crud(
         }
         Method::POST | Method::PATCH => {
             let Ok(pairs) = serde_json::from_slice::<BTreeMap<String, Option<String>>>(body) else {
-                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidKeyValJson" }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidKeyValJson" }),
+                );
             };
             store.ensure_zone(zone);
             for (k, val_opt) in pairs {
@@ -558,10 +603,16 @@ fn handle_keyvals_crud(
                     .body(Bytes::new())
                     .expect("204")
             } else {
-                json_response(StatusCode::NOT_FOUND, &json!({ "error": "KeyValZoneNotFound" }))
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "KeyValZoneNotFound" }),
+                )
             }
         }
-        _ => json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "UnsupportedMethod" })),
+        _ => json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({ "error": "UnsupportedMethod" }),
+        ),
     }
 }
 

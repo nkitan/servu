@@ -35,7 +35,10 @@ pub fn spawn_health_checkers(
         let mut rx = shutdown_rx.clone();
 
         tokio::spawn(async move {
-            let interval = cluster.health_check.interval.max(Duration::from_millis(100));
+            let interval = cluster
+                .health_check
+                .interval
+                .max(Duration::from_millis(100));
             let jitter_ms = cluster.health_check.jitter.as_millis() as u64;
 
             loop {
@@ -47,7 +50,8 @@ pub fn spawn_health_checkers(
                     if peer.admin_down.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let passed = probe_single_peer(&cluster, &peer, is_http, match_rule.as_ref()).await;
+                    let passed =
+                        probe_single_peer(&cluster, &peer, is_http, match_rule.as_ref()).await;
                     apply_probe_result(&cluster, &peer, passed);
                 }
 
@@ -92,11 +96,7 @@ async fn probe_single_peer(
         return true;
     }
 
-    let host_hdr = peer
-        .address
-        .split(':')
-        .next()
-        .unwrap_or(&peer.address);
+    let host_hdr = peer.address.split(':').next().unwrap_or(&peer.address);
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: servu-healthcheck/1.0\r\nConnection: close\r\n\r\n",
         cluster.health_check.uri
@@ -175,7 +175,9 @@ fn evaluate_http_probe_response(raw: &str, match_rule: Option<&HealthMatchConfig
 
     for (k, expected_val) in &rule.required_headers {
         let k_low = format!("{}:", k.to_ascii_lowercase());
-        let found_line = headers_lower.lines().find(|l| l.trim_start().starts_with(&k_low));
+        let found_line = headers_lower
+            .lines()
+            .find(|l| l.trim_start().starts_with(&k_low));
         match (found_line, expected_val) {
             (None, _) => return false,
             (Some(line), Some(val)) => {
@@ -223,7 +225,8 @@ fn apply_probe_result(cluster: &UpstreamCluster, peer: &UpstreamPeer, passed: bo
         if fails >= cluster.health_check.fails.max(1) {
             let was_healthy = peer.active_healthy.swap(false, Ordering::Relaxed);
             if was_healthy {
-                peer.hc_unhealthy_transitions.fetch_add(1, Ordering::Relaxed);
+                peer.hc_unhealthy_transitions
+                    .fetch_add(1, Ordering::Relaxed);
                 peer.downstart_ms.store(now_ms, Ordering::Relaxed);
             }
         }
