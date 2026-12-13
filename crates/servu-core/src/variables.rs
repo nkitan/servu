@@ -9,7 +9,6 @@ use ahash::RandomState;
 use chrono::Utc;
 use dashmap::DashMap;
 use http::{HeaderMap, Method, Uri, Version};
-use rand::RngCore;
 
 /// Per-request context used for NGINX `$variable` evaluation, access logs, and header templates.
 #[derive(Debug, Clone)]
@@ -70,16 +69,43 @@ impl KeyValStore {
     }
 }
 
-/// Generate a 32-hex-char NGINX `$request_id` and W3C `traceparent` (`00-<trace>-<span >-01`).
+/// Fast lock-free 128-bit request ID & W3C `traceparent` generator using thread-local
+/// `splitmix64` state (zero cross-core atomic contention).
 pub fn generate_trace_ids(
     incoming_request_id: Option<&str>,
     incoming_traceparent: Option<&str>,
 ) -> (String, String) {
-    let mut rng = rand::thread_rng();
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static THREAD_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+    thread_local! {
+        static LOCAL_SEQ: Cell<u64> = Cell::new(
+            THREAD_SEED.fetch_add(0x517c_c1b7_2722_0a95, Ordering::Relaxed)
+        );
+    }
+
+    #[inline]
+    fn splitmix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    let seq = LOCAL_SEQ.with(|c| {
+        let v = c.get().wrapping_add(1);
+        c.set(v);
+        v
+    });
+    let hi = splitmix64(seq);
+    let lo = splitmix64(seq.wrapping_add(0x517c_c1b7_2722_0a95));
+    let span = splitmix64(seq.wrapping_add(0xa24b_aed4_963e_e407));
+
     let mut trace_bytes = [0_u8; 16];
-    let mut span_bytes = [0_u8; 8];
-    rng.fill_bytes(&mut trace_bytes);
-    rng.fill_bytes(&mut span_bytes);
+    trace_bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    trace_bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    let span_bytes = span.to_be_bytes();
 
     let trace_hex = hex_encode(&trace_bytes);
     let span_hex = hex_encode(&span_bytes);
@@ -91,8 +117,12 @@ pub fn generate_trace_ids(
 
     let traceparent = match incoming_traceparent {
         Some(tp) if tp.split('-').count() == 4 => {
-            let parts: Vec<&str> = tp.split('-').collect();
-            format!("{}-{}-{}-{}", parts[0], parts[1], span_hex, parts[3])
+            let mut parts = tp.split('-');
+            let p0 = parts.next().unwrap_or("00");
+            let p1 = parts.next().unwrap_or(&trace_hex);
+            let _ = parts.next();
+            let p3 = parts.next().unwrap_or("01");
+            format!("{p0}-{p1}-{span_hex}-{p3}")
         }
         _ => format!("00-{trace_hex}-{span_hex}-01"),
     };

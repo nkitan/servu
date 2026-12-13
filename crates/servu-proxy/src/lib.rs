@@ -24,6 +24,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes, BytesMut};
 use http::{Request, Response, Version};
+use http_body::Body as _;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -471,7 +472,6 @@ async fn serve_hyper_stream<S>(
     let max_streams = state_swap.load().config.http.http2_max_concurrent_streams;
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let state = state_swap.load_full();
-        let body_limit = max_request_body(&state.config);
         async move {
             let client_upgrade = if req.headers().contains_key(http::header::UPGRADE) {
                 Some(hyper::upgrade::on(&mut req))
@@ -479,8 +479,11 @@ async fn serve_hyper_stream<S>(
                 None
             };
             let (parts, incoming) = req.into_parts();
-            let req_body =
-                RequestBody::Streaming(body::limited_incoming_body(incoming, body_limit));
+            let req_body = if incoming.size_hint().exact() == Some(0) {
+                RequestBody::Buffered(Bytes::new())
+            } else {
+                RequestBody::Streaming(body::limited_incoming_body(incoming, state.max_body_limit))
+            };
 
             let resp = process_http_request(
                 state,
@@ -540,7 +543,7 @@ async fn handle_http3_connection(
                 return;
             };
             let mut body_buf = BytesMut::new();
-            let limit = max_request_body(&state.config);
+            let limit = state.max_body_limit;
             while let Ok(Some(mut chunk)) = stream.recv_data().await {
                 if body_buf.len() + chunk.remaining() > limit {
                     let (p, mut b) = engine::build_error_page(
@@ -600,28 +603,6 @@ async fn handle_http3_connection(
                 let _ = stream.finish().await;
             }
         });
-    }
-}
-
-/// Largest request body any route may accept; bodies are capped while being read so a
-/// client cannot force unbounded buffering. `0` (unlimited in NGINX) maps to 1 GiB here.
-fn max_request_body(cfg: &servu_config::ServuConfig) -> usize {
-    const HARD_CAP: u64 = 1 << 30;
-    let mut max = cfg.http.client_max_body_size;
-    let mut unlimited = max == 0;
-    for srv in &cfg.http.servers {
-        for v in std::iter::once(srv.client_max_body_size)
-            .chain(srv.locations.iter().map(|l| l.client_max_body_size))
-            .flatten()
-        {
-            unlimited |= v == 0;
-            max = max.max(v);
-        }
-    }
-    if unlimited {
-        HARD_CAP as usize
-    } else {
-        max.min(HARD_CAP) as usize
     }
 }
 
