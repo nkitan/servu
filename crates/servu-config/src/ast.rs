@@ -65,10 +65,12 @@ impl ExpandedAst {
     }
 }
 
+const MAX_BLOCK_DEPTH: usize = 64;
+
 /// Parse tokens from a single file into a raw AST (prior to `include` expansion).
 pub fn parse_tokens(file: &Path, tokens: &[Token]) -> Result<Vec<Statement>> {
     let mut pos = 0;
-    let stmts = parse_statement_list(file, tokens, &mut pos, false)?;
+    let stmts = parse_statement_list(file, tokens, &mut pos, false, 0)?;
     if pos < tokens.len() {
         let tok = &tokens[pos];
         return Err(ServuError::ConfigSyntax {
@@ -86,7 +88,21 @@ fn parse_statement_list(
     tokens: &[Token],
     pos: &mut usize,
     inside_block: bool,
+    depth: usize,
 ) -> Result<Vec<Statement>> {
+    if depth > MAX_BLOCK_DEPTH {
+        let span = tokens.get(*pos).map(|t| &t.span);
+        return Err(ServuError::ConfigSyntax {
+            file: span
+                .map(|s| (*s.file).clone())
+                .unwrap_or_else(|| file.to_path_buf()),
+            line: span.map(|s| s.line).unwrap_or(1),
+            column: span.map(|s| s.column).unwrap_or(1),
+            message: format!(
+                "configuration block nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+            ),
+        });
+    }
     let mut stmts = Vec::new();
 
     while *pos < tokens.len() {
@@ -155,7 +171,7 @@ fn parse_statement_list(
                         }
                         TokenKind::LBrace => {
                             *pos += 1;
-                            let body = parse_statement_list(file, tokens, pos, true)?;
+                            let body = parse_statement_list(file, tokens, pos, true, depth + 1)?;
                             stmts.push(Statement::Block(BlockNode {
                                 name,
                                 args,
@@ -359,6 +375,19 @@ fn expand_includes_in_list(
                         })?;
                         if p.is_file() {
                             paths.push(p);
+                        } else if p
+                            .symlink_metadata()
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            return Err(ServuError::ConfigDirective {
+                                file: (*dir.span.file).clone(),
+                                line: dir.span.line,
+                                message: format!(
+                                    "broken symlink '{}' matched by include glob '{pattern_str}'",
+                                    p.display()
+                                ),
+                            });
                         }
                     }
                     paths.sort();

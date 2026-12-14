@@ -129,4 +129,65 @@ mod tests {
         assert_eq!(u.servers.len(), 2);
         assert!(u.health_check.enabled);
     }
+
+    #[test]
+    fn enforces_strict_directives_depth_and_validation() {
+        let base = Path::new(".");
+        // Strict directives rejected inside nested location block
+        let res = compile_str(
+            r#"
+            strict_directives on;
+            http {
+                server {
+                    listen 127.0.0.1:8080;
+                    location / {
+                        totally_bogus_directive 123;
+                    }
+                }
+            }
+            "#,
+            base,
+        );
+        assert!(res.is_err());
+
+        // Invalid percentage rejected
+        let bad_pct = compile_str(
+            r#"
+            http {
+                server {
+                    listen 127.0.0.1:8080;
+                    location / {
+                        fault_abort_percent 150%;
+                    }
+                }
+            }
+            "#,
+            base,
+        );
+        assert!(bad_pct.is_err());
+
+        // Invalid health match status rejected
+        let bad_match = compile_str(
+            r#"
+            http {
+                match ok {
+                    status not_a_code;
+                }
+                server { listen 127.0.0.1:8080; }
+            }
+            "#,
+            base,
+        );
+        assert!(bad_match.is_err());
+
+        // Excessive nesting depth rejected instead of overflowing stack
+        let mut deep = String::new();
+        for _ in 0..80 {
+            deep.push_str("a { ");
+        }
+        for _ in 0..80 {
+            deep.push_str("} ");
+        }
+        assert!(compile_str(&deep, base).is_err());
+    }
 }

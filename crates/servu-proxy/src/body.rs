@@ -57,10 +57,26 @@ pub fn limited_incoming_body(incoming: hyper::body::Incoming, max_bytes: usize) 
         .boxed()
 }
 
+/// Wrap any `ServuBody` with a strict byte cap enforced while streaming.
+pub fn limit_servu_body(body: ServuBody, max_bytes: usize) -> ServuBody {
+    Limited::new(body, max_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        .boxed()
+}
+
 /// Collect a `ServuBody` into `Bytes` (only called on routes that require buffering,
 /// such as `api write=on`, `proxy_cache`, `sub_filter`, or `gzip`).
 pub async fn collect_body_bytes(body: ServuBody) -> io::Result<Bytes> {
     body.collect().await.map(|c| c.to_bytes())
+}
+
+/// Collect a `ServuBody` into `Bytes` with a strict maximum byte cap.
+pub async fn collect_body_bytes_limited(body: ServuBody, max_bytes: usize) -> io::Result<Bytes> {
+    Limited::new(body, max_bytes)
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Wrapper preserving exact `Content-Length` `SizeHint` on streamed file bodies.

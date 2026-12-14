@@ -43,7 +43,7 @@ use tracing::{error, info, warn};
 pub use acme::{AcmeClient, spawn_acme_workers};
 pub use body::{ServuBody, empty_body, full_body};
 pub use engine::{IncomingMeta, ProxyRuntimeState, RequestBody, process_http_request};
-pub use tls::{SniCertResolver, build_quic_tls_config, build_tcp_tls_config};
+pub use tls::{DynamicSniResolver, SniCertResolver, build_quic_tls_config, build_tcp_tls_config};
 pub use xds::spawn_xds_watchers;
 
 #[derive(Debug, Clone)]
@@ -57,15 +57,17 @@ struct ListenerKey {
     addr: SocketAddr,
     is_quic: bool,
     ssl: bool,
+    http2: bool,
     proxy_protocol: bool,
 }
 
 /// Manages active TCP & QUIC HTTP listeners and supports live `SIGHUP` rebinding:
-/// adds newly configured `listen` sockets, gracefully stops removed sockets, and keeps
-/// unchanged sockets open without dropping connections.
+/// adds newly configured `listen` sockets, gracefully stops removed sockets, hot-swaps
+/// TLS certificates/OCSP staples on unchanged sockets, and keeps connections alive.
 #[derive(Debug, Default)]
 pub struct HttpListenerManager {
     active: HashMap<ListenerKey, (SocketAddr, watch::Sender<bool>)>,
+    dynamic_resolver: Option<Arc<DynamicSniResolver>>,
 }
 
 impl HttpListenerManager {
@@ -80,6 +82,17 @@ impl HttpListenerManager {
         global_shutdown: &watch::Receiver<bool>,
     ) -> Result<Vec<SocketAddr>> {
         let snap = runtime_state.load_full();
+        let dyn_resolver = match &self.dynamic_resolver {
+            Some(r) => {
+                r.swap(Arc::clone(&snap.cert_resolver));
+                Arc::clone(r)
+            }
+            None => {
+                let r = DynamicSniResolver::new(Arc::clone(&snap.cert_resolver));
+                self.dynamic_resolver = Some(Arc::clone(&r));
+                r
+            }
+        };
         let (tcp_specs, quic_specs) = collect_listener_specs(&snap.config.http);
 
         let mut desired: HashSet<ListenerKey> = HashSet::new();
@@ -88,6 +101,7 @@ impl HttpListenerManager {
                 addr: spec.listen.addr,
                 is_quic: false,
                 ssl: spec.listen.ssl,
+                http2: spec.listen.http2,
                 proxy_protocol: spec.listen.proxy_protocol,
             });
         }
@@ -96,11 +110,12 @@ impl HttpListenerManager {
                 addr: q.addr,
                 is_quic: true,
                 ssl: true,
+                http2: false,
                 proxy_protocol: false,
             });
         }
 
-        // 1. Stop listeners removed (or whose SSL/PP mode changed) in the reloaded config
+        // 1. Stop listeners removed (or whose SSL/HTTP2/PP mode changed) in the reloaded config
         let to_remove: Vec<ListenerKey> = self
             .active
             .keys()
@@ -120,6 +135,7 @@ impl HttpListenerManager {
                 addr: spec.listen.addr,
                 is_quic: false,
                 ssl: spec.listen.ssl,
+                http2: spec.listen.http2,
                 proxy_protocol: spec.listen.proxy_protocol,
             };
             if self.active.contains_key(&key) {
@@ -128,7 +144,7 @@ impl HttpListenerManager {
             let (stop_tx, stop_rx) = watch::channel(false);
             let local_addr = spawn_single_tcp_listener(
                 spec,
-                Arc::clone(&snap.cert_resolver),
+                Arc::clone(&dyn_resolver),
                 Arc::clone(runtime_state),
                 stop_rx,
                 global_shutdown.clone(),
@@ -142,6 +158,7 @@ impl HttpListenerManager {
                 addr: q_listen.addr,
                 is_quic: true,
                 ssl: true,
+                http2: false,
                 proxy_protocol: false,
             };
             if self.active.contains_key(&key) {
@@ -150,7 +167,7 @@ impl HttpListenerManager {
             let (stop_tx, stop_rx) = watch::channel(false);
             let local_addr = spawn_single_quic_listener(
                 q_listen,
-                Arc::clone(&snap.cert_resolver),
+                Arc::clone(&dyn_resolver),
                 Arc::clone(runtime_state),
                 stop_rx,
                 global_shutdown.clone(),
@@ -214,7 +231,7 @@ fn collect_listener_specs(
 
 fn spawn_single_tcp_listener(
     spec: MergedListenerSpec,
-    resolver: Arc<SniCertResolver>,
+    resolver: Arc<DynamicSniResolver>,
     state_swap: Arc<ArcSwap<ProxyRuntimeState>>,
     mut listener_stop: watch::Receiver<bool>,
     mut global_stop: watch::Receiver<bool>,
@@ -268,6 +285,18 @@ fn spawn_single_tcp_listener(
                             let expect_pp = listen_cfg.proxy_protocol;
 
                             tokio::spawn(async move {
+                                struct ActiveConnGuard(Arc<ArcSwap<ProxyRuntimeState>>);
+                                impl Drop for ActiveConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0
+                                            .load()
+                                            .telemetry
+                                            .global
+                                            .connections_active
+                                            .fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                }
+                                let _conn_guard = ActiveConnGuard(Arc::clone(&conn_swap));
                                 handle_tcp_connection(
                                     stream,
                                     peer_addr,
@@ -275,15 +304,9 @@ fn spawn_single_tcp_listener(
                                     expect_pp,
                                     acceptor,
                                     adv_h3,
-                                    conn_swap.clone(),
+                                    conn_swap,
                                 )
                                 .await;
-                                conn_swap
-                                    .load()
-                                    .telemetry
-                                    .global
-                                    .connections_active
-                                    .fetch_sub(1, Ordering::Relaxed);
                             });
                         }
                         Err(e) => warn!(error = %e, "TCP accept error"),
@@ -304,7 +327,7 @@ fn spawn_single_tcp_listener(
 
 fn spawn_single_quic_listener(
     q_listen: ListenConfig,
-    resolver: Arc<SniCertResolver>,
+    resolver: Arc<DynamicSniResolver>,
     state_swap: Arc<ArcSwap<ProxyRuntimeState>>,
     mut listener_stop: watch::Receiver<bool>,
     mut global_stop: watch::Receiver<bool>,
@@ -332,7 +355,49 @@ fn spawn_single_quic_listener(
                 Some(incoming) = endpoint.accept() => {
                     let conn_swap = Arc::clone(&state_swap);
                     tokio::spawn(async move {
+                        let state_now = conn_swap.load_full();
+                        let max_downstream = state_now
+                            .config
+                            .global
+                            .overload_max_active_downstream_connections
+                            as u64;
+                        let active_now = state_now
+                            .telemetry
+                            .global
+                            .connections_active
+                            .load(Ordering::Relaxed);
+                        if max_downstream > 0 && active_now >= max_downstream {
+                            state_now
+                                .telemetry
+                                .global
+                                .connections_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            incoming.refuse();
+                            return;
+                        }
                         if let Ok(quinn_conn) = incoming.await {
+                            state_now
+                                .telemetry
+                                .global
+                                .connections_accepted
+                                .fetch_add(1, Ordering::Relaxed);
+                            state_now
+                                .telemetry
+                                .global
+                                .connections_active
+                                .fetch_add(1, Ordering::Relaxed);
+                            struct H3ConnGuard(Arc<ArcSwap<ProxyRuntimeState>>);
+                            impl Drop for H3ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0
+                                        .load()
+                                        .telemetry
+                                        .global
+                                        .connections_active
+                                        .fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            let _h3_guard = H3ConnGuard(Arc::clone(&conn_swap));
                             handle_http3_connection(quinn_conn, local_quic_addr, conn_swap).await;
                         }
                     });
@@ -588,19 +653,30 @@ async fn handle_http3_connection(
             )
             .await;
 
-            // Stream response frames chunk-by-chunk over HTTP/3!
+            // Stream response frames (including HTTP/3 trailers for gRPC) chunk-by-chunk!
             let (r_parts, mut r_body) = resp.into_parts();
             let head_resp = Response::from_parts(r_parts, ());
             if stream.send_response(head_resp).await.is_ok() {
+                let mut sent_trailers = false;
                 while let Some(Ok(frame)) = r_body.frame().await {
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                        && stream.send_data(data).await.is_err()
-                    {
-                        break;
+                    match frame.into_data() {
+                        Ok(data) => {
+                            if !data.is_empty() && stream.send_data(data).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(frame) => {
+                            if let Ok(trailers) = frame.into_trailers() {
+                                let _ = stream.send_trailers(trailers).await;
+                                sent_trailers = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                let _ = stream.finish().await;
+                if !sent_trailers {
+                    let _ = stream.finish().await;
+                }
             }
         });
     }

@@ -31,6 +31,7 @@ const OPEN_FILE_CACHE_TTL: Duration = Duration::from_millis(200);
 struct CachedSmallFile {
     data: Bytes,
     file_len: u64,
+    mtime: SystemTime,
     etag: String,
     etag_hv: HeaderValue,
     last_mod_hv: HeaderValue,
@@ -38,8 +39,10 @@ struct CachedSmallFile {
     cached_at: Instant,
 }
 
-fn open_file_cache() -> &'static DashMap<(PathBuf, String), CachedSmallFile, RandomState> {
-    static CACHE: OnceLock<DashMap<(PathBuf, String), CachedSmallFile, RandomState>> =
+type OpenFileCacheKey = (PathBuf, String, Vec<String>);
+
+fn open_file_cache() -> &'static DashMap<OpenFileCacheKey, CachedSmallFile, RandomState> {
+    static CACHE: OnceLock<DashMap<OpenFileCacheKey, CachedSmallFile, RandomState>> =
         OnceLock::new();
     CACHE.get_or_init(DashMap::default)
 }
@@ -175,18 +178,20 @@ pub async fn serve_static_location(
     // Bounded 200ms open_file_cache fast path for small assets (<= 64 KiB): zero spawn_blocking!
     if !has_range {
         let cache = open_file_cache();
-        let cache_key = (base_dir.clone(), rel_path.clone());
-        if let Some(entry) = cache.get(&cache_key)
-            && entry.cached_at.elapsed() < OPEN_FILE_CACHE_TTL
-        {
-            return StaticServeOutcome::Response(build_cached_file_response(
-                entry.value(),
-                method,
-                headers,
-                loc,
-                mime_types,
-                default_type,
-            ));
+        let cache_key = (base_dir.clone(), rel_path.clone(), loc.index.clone());
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.cached_at.elapsed() < OPEN_FILE_CACHE_TTL {
+                return StaticServeOutcome::Response(build_cached_file_response(
+                    entry.value(),
+                    method,
+                    headers,
+                    loc,
+                    mime_types,
+                    default_type,
+                ));
+            }
+            drop(entry);
+            cache.remove(&cache_key);
         }
     }
 
@@ -207,6 +212,32 @@ pub async fn serve_static_location(
         } => {
             if !is_head && !has_range {
                 let cache = open_file_cache();
+                if cache.len() >= OPEN_FILE_CACHE_MAX_ENTRIES {
+                    // Evict expired entries first; if still full, evict oldest sampled entries
+                    let expired: Vec<OpenFileCacheKey> = cache
+                        .iter()
+                        .filter(|e| e.value().cached_at.elapsed() >= OPEN_FILE_CACHE_TTL)
+                        .take(128)
+                        .map(|e| e.key().clone())
+                        .collect();
+                    let mut evicted = 0_usize;
+                    for k in expired {
+                        if cache.remove(&k).is_some() {
+                            evicted += 1;
+                        }
+                    }
+                    if evicted == 0 {
+                        let mut sample: Vec<(Instant, OpenFileCacheKey)> = cache
+                            .iter()
+                            .take(64)
+                            .map(|e| (e.value().cached_at, e.key().clone()))
+                            .collect();
+                        sample.sort_unstable_by_key(|(ts, _)| *ts);
+                        for (_, k) in sample.into_iter().take(16) {
+                            cache.remove(&k);
+                        }
+                    }
+                }
                 if cache.len() < OPEN_FILE_CACHE_MAX_ENTRIES {
                     let file_len = meta.len();
                     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -220,10 +251,11 @@ pub async fn serve_static_location(
                         HeaderValue::from_str(&httpdate::fmt_http_date(mtime)),
                     ) {
                         cache.insert(
-                            (base_dir, rel_path),
+                            (base_dir, rel_path, loc.index.clone()),
                             CachedSmallFile {
                                 data: data.clone(),
                                 file_len,
+                                mtime,
                                 etag,
                                 etag_hv,
                                 last_mod_hv,
@@ -263,7 +295,9 @@ pub async fn serve_static_location(
         )),
         OpenedAsset::Directory(dir_path) => {
             if !uri_path.ends_with('/') && auto_redirect {
-                let redirect_to = format!("{uri_path}/");
+                // Collapse leading slashes to prevent protocol-relative open redirects (`//evil.com/`).
+                let safe_path = uri_path.trim_start_matches('/');
+                let redirect_to = format!("/{safe_path}/");
                 if let Ok(hv) = HeaderValue::from_str(&redirect_to) {
                     return StaticServeOutcome::Response(
                         Response::builder()
@@ -419,6 +453,25 @@ fn build_cached_file_response(
             .unwrap_or_else(|_| simple_status(StatusCode::NOT_MODIFIED));
     }
 
+    if let Some(ims) = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        && let Ok(ims_time) = httpdate::parse_http_date(ims)
+    {
+        let mtime_secs = cached
+            .mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if UNIX_EPOCH + Duration::from_secs(mtime_secs) <= ims_time {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::LAST_MODIFIED, cached.last_mod_hv.clone())
+                .body(empty_body())
+                .unwrap_or_else(|_| simple_status(StatusCode::NOT_MODIFIED));
+        }
+    }
+
     let content_type = cached
         .ext_lower
         .as_deref()
@@ -504,11 +557,21 @@ fn build_file_response(
         .map(String::as_str)
         .unwrap_or(default_type);
 
-    // Byte-range `Range: bytes=start-end` support
+    // Byte-range `Range: bytes=start-end` support (RFC 9110 §14.2)
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-        && file_len > 0
-        && let Some((start, end)) = parse_byte_range(range_hdr, file_len)
+        && range_hdr.trim().starts_with("bytes=")
     {
+        let Some((start, end)) = (if file_len > 0 {
+            parse_byte_range(range_hdr, file_len)
+        } else {
+            None
+        }) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{file_len}"))
+                .body(empty_body())
+                .unwrap_or_else(|_| simple_status(StatusCode::RANGE_NOT_SATISFIABLE));
+        };
         let chunk_len = end - start + 1;
         let body = if *method == Method::HEAD {
             empty_body()
@@ -653,6 +716,16 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
     for (name, is_dir, size, mtime) in items {
         let display_raw = if is_dir { format!("{name}/") } else { name };
         let display_safe = html_escape(&display_raw);
+        let href_encoded: String = percent_encoding::utf8_percent_encode(
+            display_raw.trim_end_matches('/'),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let href = if is_dir {
+            format!("{href_encoded}/")
+        } else {
+            href_encoded
+        };
         let ts = mtime.format("%d-%b-%Y %H:%M");
         let sz_str = if is_dir {
             "-".to_owned()
@@ -660,7 +733,7 @@ async fn render_autoindex(dir: &Path, uri_path: &str, format: &str) -> Response<
             size.to_string()
         };
         html.push_str(&format!(
-            "<a href=\"{display_safe}\">{display_safe}</a>{:width$}{ts} {:>12}\n",
+            "<a href=\"{href}\">{display_safe}</a>{:width$}{ts} {:>12}\n",
             "",
             sz_str,
             width = 50_usize.saturating_sub(display_raw.len()).max(2)

@@ -1,19 +1,66 @@
 types {
-    text/html                      html htm shtml;
-    text/css                       css;
-    text/xml                       xml;
-    text/plain                     txt;
-    image/gif                      gif;
-    image/jpeg                     jpeg jpg;
-    image/png                      png;
-    image/svg+xml                  svg svgz;
-    image/webp                     webp;
-    image/x-icon                   ico;
-    application/javascript         js mjs;
-    application/json               json;
-    application/wasm               wasm;
-    application/pdf                pdf;
-    application/zip                zip;
-    font/woff                      woff;
-    font/woff2                     woff2;
+    # Text & Markup
+    text/html                                        html htm shtml;
+    text/css                                         css;
+    text/xml                                         xml;
+    text/plain                                       txt text log;
+    text/csv                                         csv;
+    text/markdown                                    md markdown;
+    text/calendar                                    ics ifb;
+    text/cache-manifest                              appcache manifest;
+
+    # JavaScript, JSON & Web Apps
+    application/javascript                           js mjs;
+    application/json                                 json map;
+    application/manifest+json                        webmanifest;
+    application/wasm                                 wasm;
+    application/xml                                  xsl xsd;
+    application/atom+xml                             atom;
+    application/rss+xml                              rss;
+    application/xhtml+xml                            xhtml;
+    application/yaml                                 yaml yml;
+
+    # Images
+    image/avif                                       avif;
+    image/webp                                       webp;
+    image/png                                        png apng;
+    image/jpeg                                       jpeg jpg jpe;
+    image/gif                                        gif;
+    image/svg+xml                                    svg svgz;
+    image/x-icon                                     ico;
+    image/bmp                                        bmp;
+    image/tiff                                       tif tiff;
+
+    # Fonts
+    font/woff2                                       woff2;
+    font/woff                                        woff;
+    font/ttf                                         ttf;
+    font/otf                                         otf;
+    application/vnd.ms-fontobject                    eot;
+
+    # Audio & Video
+    audio/mpeg                                       mp3;
+    audio/ogg                                        ogg oga opus;
+    audio/wav                                        wav;
+    audio/webm                                       weba;
+    audio/mp4                                        m4a;
+    audio/flac                                       flac;
+    video/mp4                                        mp4 m4v;
+    video/webm                                       webm;
+    video/ogg                                        ogv;
+    video/quicktime                                  mov;
+    video/x-matroska                                 mkv;
+    application/vnd.apple.mpegurl                    m3u8;
+    video/mp2t                                       ts;
+
+    # Documents & Archives
+    application/pdf                                  pdf;
+    application/zip                                  zip;
+    application/gzip                                 gz;
+    application/x-tar                                tar;
+    application/x-bzip2                              bz2;
+    application/x-xz                                 xz;
+    application/zstd                                 zst;
+    application/x-7z-compressed                      7z;
+    application/octet-stream                         bin exe dll deb dmg iso img msi;
 }

@@ -60,9 +60,21 @@ impl RateLimitZone {
     pub fn check(&self, key: &str, burst: u32, nodelay: bool, dry_run: bool) -> RateLimitDecision {
         let now_ns = self.origin.elapsed().as_nanos() as u64;
         let t = self.emission_interval_ns;
-        let burst_allowance_ns = u64::from(burst) * t;
+        let burst_allowance_ns = u64::from(burst).saturating_mul(t);
 
-        if self.tats.len() >= self.max_entries && !self.tats.contains_key(key) {
+        // Fast path: existing key under shared read lock (zero heap allocation)
+        if let Some(existing) = self.tats.get(key) {
+            return self.update_tat(
+                existing.value(),
+                now_ns,
+                t,
+                burst_allowance_ns,
+                nodelay,
+                dry_run,
+            );
+        }
+
+        if self.tats.len() >= self.max_entries {
             let stale: Vec<String> = self
                 .tats
                 .iter()
@@ -70,8 +82,23 @@ impl RateLimitZone {
                 .take(128)
                 .map(|e| e.key().clone())
                 .collect();
+            let mut evicted = 0_usize;
             for k in stale {
-                self.tats.remove(&k);
+                if self.tats.remove(&k).is_some() {
+                    evicted += 1;
+                }
+            }
+            if evicted == 0 && self.tats.len() >= self.max_entries {
+                // Hard cap: evict oldest-looking sampled key so unique-key floods cannot OOM.
+                if let Some(victim) = self
+                    .tats
+                    .iter()
+                    .take(32)
+                    .min_by_key(|e| e.value().load(Ordering::Relaxed))
+                    .map(|e| e.key().clone())
+                {
+                    self.tats.remove(&victim);
+                }
             }
         }
 
@@ -79,8 +106,27 @@ impl RateLimitZone {
             .tats
             .entry(key.to_owned())
             .or_insert_with(|| AtomicU64::new(0));
+        self.update_tat(
+            entry.value(),
+            now_ns,
+            t,
+            burst_allowance_ns,
+            nodelay,
+            dry_run,
+        )
+    }
 
-        let mut prev_tat = entry.value().load(Ordering::Relaxed);
+    #[inline]
+    fn update_tat(
+        &self,
+        tat_atom: &AtomicU64,
+        now_ns: u64,
+        t: u64,
+        burst_allowance_ns: u64,
+        nodelay: bool,
+        dry_run: bool,
+    ) -> RateLimitDecision {
+        let mut prev_tat = tat_atom.load(Ordering::Relaxed);
         loop {
             let base_tat = prev_tat.max(now_ns);
             let new_tat = base_tat.saturating_add(t);
@@ -95,7 +141,7 @@ impl RateLimitZone {
                 return RateLimitDecision::Rejected;
             }
 
-            match entry.value().compare_exchange_weak(
+            match tat_atom.compare_exchange_weak(
                 prev_tat,
                 new_tat,
                 Ordering::Relaxed,
@@ -154,27 +200,50 @@ impl ConnLimitZone {
     }
 
     pub fn try_acquire(&self, key: &str, max_conns: u32, dry_run: bool) -> Option<ConnLimitGuard> {
-        if self.counts.len() >= self.max_entries && !self.counts.contains_key(key) {
-            let idle: Vec<String> = self
-                .counts
-                .iter()
-                .filter(|e| e.value().load(Ordering::Relaxed) == 0)
-                .take(128)
-                .map(|e| e.key().clone())
-                .collect();
-            for k in idle {
-                self.counts.remove(&k);
+        let counter = if let Some(existing) = self.counts.get(key) {
+            Arc::clone(existing.value())
+        } else {
+            if self.counts.len() >= self.max_entries {
+                let idle: Vec<String> = self
+                    .counts
+                    .iter()
+                    .filter(|e| {
+                        e.value().load(Ordering::Acquire) == 0 && Arc::strong_count(e.value()) == 1
+                    })
+                    .take(128)
+                    .map(|e| e.key().clone())
+                    .collect();
+                let mut evicted = 0_usize;
+                for k in idle {
+                    if self
+                        .counts
+                        .remove_if(&k, |_, v| {
+                            v.load(Ordering::Acquire) == 0 && Arc::strong_count(v) == 1
+                        })
+                        .is_some()
+                    {
+                        evicted += 1;
+                    }
+                }
+                if evicted == 0 && self.counts.len() >= self.max_entries {
+                    if dry_run {
+                        self.stats.rejected_dry_run.fetch_add(1, Ordering::Relaxed);
+                        return Some(ConnLimitGuard { counter: None });
+                    }
+                    self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
             }
-        }
-        let counter = Arc::clone(
-            self.counts
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-                .value(),
-        );
-        let cur = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            Arc::clone(
+                self.counts
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                    .value(),
+            )
+        };
+        let cur = counter.fetch_add(1, Ordering::AcqRel) + 1;
         if cur > u64::from(max_conns) {
-            counter.fetch_sub(1, Ordering::Relaxed);
+            counter.fetch_sub(1, Ordering::AcqRel);
             if dry_run {
                 self.stats.rejected_dry_run.fetch_add(1, Ordering::Relaxed);
                 return Some(ConnLimitGuard { counter: None });
@@ -228,15 +297,47 @@ impl StickTable {
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_millis() as u64;
-        if self.entries.len() >= self.config.max_entries && !self.entries.contains_key(key) {
-            return;
-        }
-        let item = Arc::clone(
-            self.entries
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(StickEntry::default()))
-                .value(),
-        );
+        let item = if let Some(existing) = self.entries.get(key) {
+            Arc::clone(existing.value())
+        } else {
+            if self.entries.len() >= self.config.max_entries {
+                let expire_ms = self.config.expire.as_millis() as u64;
+                let expired: Vec<String> = self
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        expire_ms > 0
+                            && now_ms.saturating_sub(
+                                e.value().last_seen_epoch_ms.load(Ordering::Relaxed),
+                            ) >= expire_ms
+                    })
+                    .take(64)
+                    .map(|e| e.key().clone())
+                    .collect();
+                let mut evicted = 0_usize;
+                for k in expired {
+                    if self.entries.remove(&k).is_some() {
+                        evicted += 1;
+                    }
+                }
+                if evicted == 0
+                    && let Some(oldest) = self
+                        .entries
+                        .iter()
+                        .take(32)
+                        .min_by_key(|e| e.value().last_seen_epoch_ms.load(Ordering::Relaxed))
+                        .map(|e| e.key().clone())
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+            Arc::clone(
+                self.entries
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(StickEntry::default()))
+                    .value(),
+            )
+        };
         item.total_requests.fetch_add(1, Ordering::Relaxed);
         if status >= 400 {
             item.http_errors.fetch_add(1, Ordering::Relaxed);
@@ -262,17 +363,18 @@ impl StickTable {
     }
 }
 
-/// Verify HTTP `Authorization: Basic <b64>` against an `htpasswd` file (`{SHA}`, `{SHA256}`, or plain).
+/// Verify HTTP `Authorization: Basic <b64>` against an `htpasswd` file (`{SHA}`, `{SHA256}`, or `{PLAIN}`).
+/// Unrecognized hash formats (such as `$2y$` bcrypt or `$apr1$`) are rejected rather than falling back to plaintext.
 pub fn verify_basic_auth(auth_header: Option<&str>, user_file: &Path) -> bool {
     let Some(hdr) = auth_header else {
         return false;
     };
-    let Some(b64) = hdr
-        .strip_prefix("Basic ")
-        .or_else(|| hdr.strip_prefix("basic "))
-    else {
+    let Some((scheme, b64)) = hdr.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
     let Ok(decoded_bytes) = B64_STD.decode(b64.trim()) else {
         return false;
     };
@@ -306,10 +408,13 @@ pub fn verify_basic_auth(auth_header: Option<&str>, user_file: &Path) -> bool {
             let mut sha = Sha256::new();
             sha.update(password.as_bytes());
             let actual_hex = servu_core::variables::hex_encode(&sha.finalize());
-            return constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes());
-        } else {
-            let plain = stored_hash.strip_prefix("{PLAIN}").unwrap_or(stored_hash);
+            let expected_lower = expected_hex.to_ascii_lowercase();
+            return constant_time_eq(actual_hex.as_bytes(), expected_lower.as_bytes());
+        } else if let Some(plain) = stored_hash.strip_prefix("{PLAIN}") {
             return constant_time_eq(password.as_bytes(), plain.as_bytes());
+        } else {
+            // Reject unrecognized hash schemes instead of comparing raw hash text as plaintext.
+            return false;
         }
     }
     false
@@ -341,11 +446,15 @@ pub struct VerifiedJwtClaims {
 
 /// Verify an RFC 7519 `Bearer <jwt>` token using `HS256`, `HS384`, or `HS512` and check `exp`/`nbf`.
 pub fn verify_jwt_bearer(auth_header: Option<&str>, secret: &[u8]) -> Option<VerifiedJwtClaims> {
+    if secret.is_empty() {
+        return None;
+    }
     let hdr = auth_header?;
-    let token = hdr
-        .strip_prefix("Bearer ")
-        .or_else(|| hdr.strip_prefix("bearer "))?
-        .trim();
+    let (scheme, token) = hdr.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
 
     let mut parts = token.split('.');
     let header_b64 = parts.next()?;
@@ -389,17 +498,19 @@ pub fn verify_jwt_bearer(auth_header: Option<&str>, secret: &[u8]) -> Option<Ver
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
-        .as_secs();
+        .as_secs_f64();
 
-    if let Some(exp) = raw_claims.get("exp").and_then(|v| v.as_u64())
-        && now_secs >= exp
-    {
-        return None;
+    if let Some(exp_val) = raw_claims.get("exp") {
+        let exp = exp_val.as_f64().filter(|v| v.is_finite())?;
+        if now_secs >= exp {
+            return None;
+        }
     }
-    if let Some(nbf) = raw_claims.get("nbf").and_then(|v| v.as_u64())
-        && now_secs < nbf
-    {
-        return None;
+    if let Some(nbf_val) = raw_claims.get("nbf") {
+        let nbf = nbf_val.as_f64().filter(|v| v.is_finite())?;
+        if now_secs < nbf {
+            return None;
+        }
     }
 
     let sub = raw_claims
@@ -435,7 +546,7 @@ impl EdgeWaf {
     pub fn new() -> Self {
         let patterns = [
             r"(?i)(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/)",
-            r"(?i)(union\s+all\s+select|union\s+select|or\s+1=1|information_schema\.tables)",
+            r"(?i)(union\s+all\s+select|union\s+select|\bor\s+1=1\b|information_schema\.tables)",
             r"(?i)(<script[\s>]|javascript:|onerror\s*=|onload\s*=)",
             r"(?i)(\$\{jndi:(ldap|rmi|dns|iiop)://)",
             r"(?i)(/etc/passwd|/etc/shadow|cmd\.exe|/bin/sh\b)",
@@ -454,11 +565,24 @@ impl EdgeWaf {
         }
     }
 
-    /// Inspect request URI, query string, and user-agent. Returns matched rule name if malicious.
+    /// Inspect request URI, query string (including URL-decoded forms), and user-agent.
+    /// Returns matched rule name if malicious.
     #[inline]
     pub fn inspect(&self, uri_and_query: &str, user_agent: Option<&str>) -> Option<&'static str> {
         if let Some(idx) = self.signatures.matches(uri_and_query).into_iter().next() {
             return Some(self.rule_names[idx]);
+        }
+        if uri_and_query.contains('%') {
+            let dec1 = percent_encoding::percent_decode_str(uri_and_query).decode_utf8_lossy();
+            if let Some(idx) = self.signatures.matches(dec1.as_ref()).into_iter().next() {
+                return Some(self.rule_names[idx]);
+            }
+            if dec1.contains('%') {
+                let dec2 = percent_encoding::percent_decode_str(dec1.as_ref()).decode_utf8_lossy();
+                if let Some(idx) = self.signatures.matches(dec2.as_ref()).into_iter().next() {
+                    return Some(self.rule_names[idx]);
+                }
+            }
         }
         if let Some(ua) = user_agent
             && let Some(idx) = self.signatures.matches(ua).into_iter().next()
@@ -564,9 +688,50 @@ mod tests {
 
         let waf = EdgeWaf::new();
         assert_eq!(waf.inspect("/api/v1/items?id=42", None), None);
+        assert_eq!(waf.inspect("/search?q=for%201=1", None), None);
         assert_eq!(
             waf.inspect("/download?file=../../etc/passwd", None),
             Some("path-traversal")
         );
+        assert_eq!(
+            waf.inspect("/search?q=%3cscript%3ealert(1)%3c/script%3e", None),
+            Some("cross-site-scripting")
+        );
+        assert_eq!(
+            waf.inspect("/search?q=%252e%252e%252fetc/passwd", None),
+            Some("path-traversal")
+        );
+
+        // JWT rejects empty secret and expired float exp
+        assert!(verify_jwt_bearer(Some(&bearer), b"").is_none());
+        let exp_float_payload = B64_URL.encode(r#"{"sub":"alice","exp":1000.5}"#);
+        let exp_input = format!("{hdr}.{exp_float_payload}");
+        let mut mac2 = Hmac::<Sha256>::new_from_slice(secret).expect("hmac");
+        mac2.update(exp_input.as_bytes());
+        let exp_sig = B64_URL.encode(mac2.finalize().into_bytes());
+        assert!(
+            verify_jwt_bearer(Some(&format!("BEARER {exp_input}.{exp_sig}")), secret).is_none()
+        );
+    }
+
+    #[test]
+    fn basic_auth_rejects_unknown_hash_schemes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let htpasswd = dir.path().join("htpasswd");
+        let mut sha = Sha256::new();
+        sha.update(b"s3cr3t");
+        let sha256_hex = servu_core::variables::hex_encode(&sha.finalize());
+        fs::write(
+            &htpasswd,
+            format!("alice:{{SHA256}}{sha256_hex}\nbob:$2y$10$abcdef1234567890\n"),
+        )
+        .expect("write htpasswd");
+
+        let ok_hdr = format!("BASIC {}", B64_STD.encode("alice:s3cr3t"));
+        assert!(verify_basic_auth(Some(&ok_hdr), &htpasswd));
+
+        // Unknown bcrypt hash must NOT match raw hash text as plaintext!
+        let bypass_hdr = format!("Basic {}", B64_STD.encode("bob:$2y$10$abcdef1234567890"));
+        assert!(!verify_basic_auth(Some(&bypass_hdr), &htpasswd));
     }
 }

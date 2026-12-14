@@ -221,10 +221,7 @@ impl PortVhostTable {
 
     #[inline]
     pub fn resolve(&self, host_header: &str) -> usize {
-        let host = host_header
-            .split(':')
-            .next()
-            .unwrap_or(host_header)
+        let host = servu_core::variables::strip_host_port(host_header)
             .trim_end_matches('.')
             .to_ascii_lowercase();
 
@@ -441,17 +438,111 @@ fn compile_single_map(cfg: &MapConfig) -> CompiledMap {
     }
 }
 
-/// Apply NGINX `rewrite` regex replacement supporting `$1..$9` capture groups and `$var` context interpolation.
+/// Apply NGINX `rewrite` regex replacement supporting `$1..$9` capture groups and `$var` context interpolation
+/// in a single pass so attacker-controlled capture text is never re-interpolated as `$var`.
 pub fn apply_rewrite(
     rule: &CompiledRewrite,
     current_path: &str,
     ctx: &RequestContext,
 ) -> Option<String> {
     let caps = rule.regex.captures(current_path)?;
-    let mut replaced = rule.replacement.clone();
-    for idx in (1..caps.len()).rev() {
-        let val = caps.get(idx).map(|m| m.as_str()).unwrap_or("");
-        replaced = replaced.replace(&format!("${idx}"), val);
+    let tmpl = &rule.replacement;
+    if !tmpl.contains('$') {
+        return Some(tmpl.clone());
     }
-    Some(ctx.interpolate(&replaced))
+    let bytes = tmpl.as_bytes();
+    let mut out = String::with_capacity(tmpl.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let digit = (bytes[i + 1] - b'0') as usize;
+                if let Some(m) = caps.get(digit) {
+                    out.push_str(m.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(end_rel) = tmpl[i + 2..].find('}') {
+                    let var_name = &tmpl[i + 2..i + 2 + end_rel];
+                    if let Ok(idx) = var_name.parse::<usize>() {
+                        if let Some(m) = caps.get(idx) {
+                            out.push_str(m.as_str());
+                        }
+                    } else {
+                        out.push_str(&ctx.get_var(var_name));
+                    }
+                    i += 3 + end_rel;
+                    continue;
+                }
+            } else {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end > start {
+                    let var_name = &tmpl[start..end];
+                    out.push_str(&ctx.get_var(var_name));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = tmpl[i..].chars().next().unwrap_or('$');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, HeaderValue, Method, Uri, Version};
+    use std::net::SocketAddr;
+
+    #[test]
+    fn apply_rewrite_prevents_variable_injection_from_captures() {
+        let rule = CompiledRewrite {
+            regex: Regex::new("^/go/(.*)$").expect("re"),
+            replacement: "/dest/$1/$host".into(),
+            flag: servu_config::RewriteFlag::None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_static("app.local"));
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer TOPSECRET"),
+        );
+        let ctx = RequestContext {
+            request_id: "id".into(),
+            traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+            remote_addr: "127.0.0.1:1234".parse::<SocketAddr>().expect("sa"),
+            local_addr: "127.0.0.1:80".parse::<SocketAddr>().expect("sa"),
+            scheme: "http",
+            server_name: "app.local".into(),
+            method: Method::GET,
+            uri: Uri::from_static("/go/$http_authorization"),
+            version: Version::HTTP_11,
+            headers,
+            ssl_protocol: None,
+            ssl_cipher: None,
+            status: 200,
+            body_bytes_sent: 0,
+            request_length: 0,
+            request_time_secs: 0.0,
+            upstream_addr: None,
+            upstream_status: None,
+            upstream_response_time_secs: None,
+            cache_status: None,
+            custom_vars: Default::default(),
+        };
+        let out = apply_rewrite(&rule, "/go/$http_authorization", &ctx).expect("rewrite");
+        assert_eq!(out, "/dest/$http_authorization/app.local");
+        assert!(!out.contains("TOPSECRET"));
+    }
 }

@@ -28,6 +28,9 @@ pub fn parse_proxy_protocol(
             return Err("unsupported PROXY v2 version");
         }
         let cmd = ver_cmd & 0x0F;
+        if cmd > 0x01 {
+            return Err("unsupported PROXY v2 command");
+        }
         let fam_proto = buf[13];
         let payload_len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
         let total_len = 16 + payload_len;
@@ -44,7 +47,10 @@ pub fn parse_proxy_protocol(
         }
         let addr_slice = &buf[16..total_len];
         match fam_proto & 0xF0 {
-            0x10 if addr_slice.len() >= 12 => {
+            0x10 => {
+                if addr_slice.len() < 12 {
+                    return Err("truncated PROXY v2 IPv4 address");
+                }
                 // AF_INET (IPv4)
                 let src_ip =
                     Ipv4Addr::new(addr_slice[0], addr_slice[1], addr_slice[2], addr_slice[3]);
@@ -58,7 +64,10 @@ pub fn parse_proxy_protocol(
                     consumed: total_len,
                 }))
             }
-            0x20 if addr_slice.len() >= 36 => {
+            0x20 => {
+                if addr_slice.len() < 36 {
+                    return Err("truncated PROXY v2 IPv6 address");
+                }
                 // AF_INET6 (IPv6)
                 let mut src_oct = [0_u8; 16];
                 let mut dst_oct = [0_u8; 16];
@@ -78,11 +87,12 @@ pub fn parse_proxy_protocol(
                     consumed: total_len,
                 }))
             }
-            _ => Ok(Some(ParsedProxyHeader {
+            0x00 | 0x30 => Ok(Some(ParsedProxyHeader {
                 client_addr: None,
                 dest_addr: None,
                 consumed: total_len,
             })),
+            _ => Err("unsupported PROXY v2 address family"),
         }
     } else if buf.starts_with(b"PROXY ") {
         let Some(lf_pos) = buf.iter().position(|&b| b == b'\n') else {
@@ -91,9 +101,14 @@ pub fn parse_proxy_protocol(
             }
             return Ok(None);
         };
-        let line = std::str::from_utf8(&buf[..=lf_pos])
-            .map_err(|_| "invalid UTF-8 in PROXY v1 header")?
-            .trim_end_matches(['\r', '\n']);
+        if lf_pos >= 108 {
+            return Err("PROXY v1 line exceeds 108-byte limit");
+        }
+        if lf_pos == 0 || buf[lf_pos - 1] != b'\r' {
+            return Err("PROXY v1 header must end with CRLF");
+        }
+        let line = std::str::from_utf8(&buf[..lf_pos - 1])
+            .map_err(|_| "invalid UTF-8 in PROXY v1 header")?;
         let parts: Vec<&str> = line.split(' ').collect();
         if parts.len() >= 2 && parts[1] == "UNKNOWN" {
             return Ok(Some(ParsedProxyHeader {
@@ -105,8 +120,27 @@ pub fn parse_proxy_protocol(
         if parts.len() != 6 {
             return Err("malformed PROXY v1 header fields");
         }
-        let src_ip: IpAddr = parts[2].parse().map_err(|_| "invalid PROXY v1 src IP")?;
-        let dst_ip: IpAddr = parts[3].parse().map_err(|_| "invalid PROXY v1 dst IP")?;
+        let (src_ip, dst_ip) = match parts[1] {
+            "TCP4" => {
+                let s: Ipv4Addr = parts[2]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 TCP4 src IP")?;
+                let d: Ipv4Addr = parts[3]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 TCP4 dst IP")?;
+                (IpAddr::V4(s), IpAddr::V4(d))
+            }
+            "TCP6" => {
+                let s: Ipv6Addr = parts[2]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 TCP6 src IP")?;
+                let d: Ipv6Addr = parts[3]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 TCP6 dst IP")?;
+                (IpAddr::V6(s), IpAddr::V6(d))
+            }
+            _ => return Err("unsupported PROXY v1 protocol"),
+        };
         let src_port: u16 = parts[4].parse().map_err(|_| "invalid PROXY v1 src port")?;
         let dst_port: u16 = parts[5].parse().map_err(|_| "invalid PROXY v1 dst port")?;
         Ok(Some(ParsedProxyHeader {

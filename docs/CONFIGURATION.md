@@ -7,7 +7,7 @@ Syntax is NGINX syntax: `directive args;` and `name args { ... }`, `#` comments,
 
 `user worker_processes worker_cpu_affinity worker_priority worker_rlimit_nofile worker_shutdown_timeout daemon master_process pid lock_file working_directory error_log pcre_jit timer_resolution env load_module strict_directives`
 
-With `strict_directives on;`, unknown directives are an error. Otherwise they are kept and ignored.
+With `strict_directives on;` (including via `-g "strict_directives on;"`), unknown directives or blocks in any context (`main`, `events`, `http`, `upstream`, `server`, `location`, `stream`, `match`) are rejected as errors. Otherwise they are kept and ignored.
 
 ### HAProxy-style globals
 `maxconn nbthread tune_bufsize tune_maxrewrite tune_ssl_default_dh_param stats_socket stats_timeout`
@@ -16,7 +16,7 @@ With `strict_directives on;`, unknown directives are an error. Otherwise they ar
 ### Envoy-style globals
 `envoy_node_id envoy_cluster_name envoy_zone envoy_sub_zone xds_bootstrap_file dynamic_endpoints_file overload_max_heap_bytes overload_max_active_downstream_connections adaptive_concurrency adaptive_concurrency_min_rtt layered_runtime_admin tracing_provider tracing_propagate_w3c tracing_propagate_b3 generate_request_id preserve_external_request_id default_retry_budget_percent default_retry_min_concurrency circuit_breaker_default_* outlier_default_*`
 
-Parsed but not yet acted on: `nbthread`, `stats_socket`, `xds_bootstrap_file`, `dynamic_endpoints_file`, `overload_max_heap_bytes`, `adaptive_concurrency*`, `worker_cpu_affinity`, `worker_priority`, `user/group` privilege drop.
+Parsed but not yet acted on: `nbthread`, `stats_socket`, `overload_max_heap_bytes`, `adaptive_concurrency*`, `worker_cpu_affinity`, `worker_priority`, in-process `user/group` privilege drop (handled via systemd `User=servu`/`Group=servu` or Docker `USER servu`). `dynamic_endpoints_file` and `xds_bootstrap_file` are active at runtime.
 
 ## events
 `worker_connections use multi_accept accept_mutex accept_mutex_delay worker_aio_requests` (accepted, mostly informational under Tokio).
@@ -38,8 +38,13 @@ Envoy-style: `retry_backoff_* hedged_requests hedge_delay mirror shadow_sample_p
 Built-in endpoints: `status;` (Angie), `api write=on;` (NGINX Plus), `prometheus;`, `haproxy_stats;`, `stub_status;`, `health_endpoint;`, `tarpit;`.
 
 ## stream
-`upstream`, `map` (SNI routes), `server { listen [udp]; proxy_pass; ssl_preread; proxy_protocol; proxy_connect_timeout; proxy_responses; allow/deny; }`.
-The `stream` block is compiled but needs to be placed in `servu.conf` at top level.
+`upstream`, `map` (SNI routes), `server { listen [udp] [proxy_protocol]; proxy_pass; ssl_preread; proxy_protocol; proxy_connect_timeout; proxy_timeout; proxy_responses; allow/deny; limit_conn; }`.
+The `stream` block is placed in `servu.conf` at top level and is hot-reloaded on `SIGHUP`.
+When using `$ssl_preread_server_name`, unmapped SNI hostnames are rejected unless they match a declared `stream` `upstream` (preventing arbitrary-host SSRF).
+
+## Authentication notes
+- `auth_basic_user_file` supports `{SHA}`, `{SHA256}`, and explicit `{PLAIN}` entries. Unrecognized hash schemes are rejected rather than falling back to plaintext.
+- `auth_jwt` validates HS256/HS384/HS512 signatures and `exp`/`nbf` numeric claims (including floats), rejecting empty secrets and `alg: none`.
 
 ## Management API
 - `GET /status/...` returns the JSON tree (`connections`, `http/server_zones`, `http/upstreams`, `http/caches`, ...).

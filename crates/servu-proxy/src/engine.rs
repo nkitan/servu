@@ -266,6 +266,17 @@ pub async fn process_http_request(
         .global
         .requests_current
         .fetch_add(1, Ordering::Relaxed);
+    struct CurrentReqGuard(Arc<ProxyRuntimeState>);
+    impl Drop for CurrentReqGuard {
+        fn drop(&mut self) {
+            self.0
+                .telemetry
+                .global
+                .requests_current
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let _req_guard = CurrentReqGuard(Arc::clone(&state));
 
     if state.config.http.merge_slashes && uri.path().contains("//") {
         let collapsed = collapse_slashes(uri.path());
@@ -387,6 +398,13 @@ pub async fn process_http_request(
             .or_else(|| vhost.match_location(err_target, true))
         {
             let orig_status = response.status();
+            update_ctx_uri(&mut ctx, err_target);
+            if !err_target.starts_with('@')
+                && ctx.method != Method::GET
+                && ctx.method != Method::HEAD
+            {
+                ctx.method = Method::GET;
+            }
             let mut fallback_resp = execute_location(
                 &state,
                 vhost,
@@ -448,12 +466,6 @@ pub async fn process_http_request(
         state.append_access_log(path, &rendered);
     }
 
-    state
-        .telemetry
-        .global
-        .requests_current
-        .fetch_sub(1, Ordering::Relaxed);
-
     response
 }
 
@@ -491,7 +503,7 @@ async fn execute_vhost_pipeline(
 
     // ACME HTTP-01 challenge responder (`/.well-known/acme-challenge/<token>`)
     if let Some(token) = ctx.uri.path().strip_prefix("/.well-known/acme-challenge/")
-        && !token.contains('/')
+        && crate::acme::is_valid_acme_token(token)
         && let Some(ref acme_name) = vhost.config.acme_client
         && let Some(acme_cfg) = state.config.http.acme_clients.get(acme_name)
     {
@@ -501,7 +513,12 @@ async fn execute_vhost_pipeline(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(full_body(key_auth))
-                .expect("acme response");
+                .unwrap_or_else(|_| {
+                    build_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &state.config.http.server_tokens,
+                    )
+                });
         }
     }
 
@@ -577,7 +594,7 @@ fn execute_location<'a>(
     Box::pin(async move {
         let cfg = &loc.config;
 
-        // 1. Fast-reject `Content-Length` > `client_max_body_size` before reading a single byte
+        // 1. Fast-reject `Content-Length` > `client_max_body_size` and enforce per-location cap on streams
         let max_body = cfg
             .client_max_body_size
             .unwrap_or(state.config.http.client_max_body_size);
@@ -594,8 +611,21 @@ fn execute_location<'a>(
                 &state.config.http.server_tokens,
             );
         }
+        let body = match body {
+            RequestBody::Streaming(s) if max_body > 0 => RequestBody::Streaming(
+                crate::body::limit_servu_body(s, max_body.min(usize::MAX as u64) as usize),
+            ),
+            other => other,
+        };
 
-        // 2. CORS preflight
+        // 2. IP/CIDR Access Control (always runs before CORS preflight so OPTIONS cannot bypass ACLs)
+        if !cfg.access_rules.is_empty()
+            && !evaluate_access_rules(&cfg.access_rules, ctx.remote_addr.ip())
+        {
+            return build_error_page(StatusCode::FORBIDDEN, &state.config.http.server_tokens);
+        }
+
+        // 3. CORS preflight
         if ctx.method == Method::OPTIONS
             && let Some(ref origin) = cfg.cors_allow_origin
         {
@@ -620,13 +650,6 @@ fn execute_location<'a>(
             return resp.body(empty_body()).unwrap_or_else(|_| {
                 build_error_page(StatusCode::BAD_REQUEST, &state.config.http.server_tokens)
             });
-        }
-
-        // 3. IP/CIDR Access Control
-        if !cfg.access_rules.is_empty()
-            && !evaluate_access_rules(&cfg.access_rules, ctx.remote_addr.ip())
-        {
-            return build_error_page(StatusCode::FORBIDDEN, &state.config.http.server_tokens);
         }
 
         // 4. Edge WAF inspection
@@ -728,11 +751,23 @@ fn execute_location<'a>(
             }
         }
 
-        // 6b. NGINX `auth_request` internal subrequest authentication
-        if let Some(ref auth_uri_str) = cfg.auth_request_uri
-            && depth < 6
-            && let Some(auth_loc) = vhost.match_location(auth_uri_str, true)
-        {
+        // 6b. NGINX `auth_request` internal subrequest authentication (strictly fail-closed)
+        if let Some(ref auth_uri_str) = cfg.auth_request_uri {
+            if depth >= 6 {
+                return build_error_page(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &state.config.http.server_tokens,
+                );
+            }
+            let Some(auth_loc) = vhost
+                .match_named_location(auth_uri_str)
+                .or_else(|| vhost.match_location(auth_uri_str, true))
+            else {
+                return build_error_page(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &state.config.http.server_tokens,
+                );
+            };
             let mut sub_ctx = ctx.clone();
             sub_ctx.method = Method::GET;
             if let Ok(parsed_auth_uri) = auth_uri_str.parse::<Uri>() {
@@ -1281,16 +1316,41 @@ async fn execute_reverse_proxy(
                     match upstream_resp {
                         Ok(resp) => {
                             let (parts, resp_body) = resp.into_parts();
-                            let collected = collect_body_bytes(resp_body).await.unwrap_or_default();
+                            let cache_cap = if cz.config.max_size_bytes > 0 {
+                                cz.config.max_size_bytes.min(64 * 1024 * 1024) as usize
+                            } else {
+                                64 * 1024 * 1024
+                            };
+                            let collected =
+                                match crate::body::collect_body_bytes_limited(resp_body, cache_cap)
+                                    .await
+                                {
+                                    Ok(b) => b,
+                                    Err(_) => {
+                                        drop(lock_owner);
+                                        return build_error_page(
+                                            StatusCode::BAD_GATEWAY,
+                                            &state.config.http.server_tokens,
+                                        );
+                                    }
+                                };
                             let no_cache = loc.proxy_no_cache_vars.iter().any(|v| {
                                 let val = ctx.interpolate(v);
                                 !val.is_empty() && val != "0"
                             });
+                            let has_set_cookie = parts.headers.contains_key(header::SET_COOKIE);
+                            let vary_star = parts
+                                .headers
+                                .get(header::VARY)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.split(',').any(|p| p.trim() == "*"));
                             let cc_hdr = parts
                                 .headers
                                 .get(header::CACHE_CONTROL)
                                 .and_then(|v| v.to_str().ok());
                             if !no_cache
+                                && !has_set_cookie
+                                && !vary_star
                                 && let Some(ttl) = resolve_cache_ttl(
                                     parts.status.as_u16(),
                                     cc_hdr,
@@ -1689,7 +1749,10 @@ async fn execute_hedged_cluster_request(
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
                 Ok(resp)
             }
-            Err(sc) => Err(sc),
+            Err(sc) => {
+                cluster.record_outcome(&l1.peer, None, t0.elapsed(), body.len() as u64, 0, true);
+                Err(sc)
+            }
         };
     };
 
@@ -1719,16 +1782,33 @@ async fn execute_hedged_cluster_request(
 
     tokio::select! {
         (res1, l1) = &mut primary_fut => {
-            if let Ok(resp) = res1 {
+            if let Ok(mut resp) = res1 {
                 cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
+                if let Some(ref sc) = l1.set_sticky_cookie
+                    && let Ok(hv) = HeaderValue::from_str(sc)
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
                 ctx.upstream_addr = Some(l1.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
                 Ok(resp)
             } else {
+                cluster.record_outcome(&l1.peer, None, t0.elapsed(), body.len() as u64, 0, true);
                 let (res2, l2) = hedge_fut.await;
-                let resp = res2?;
+                let mut resp = match res2 {
+                    Ok(r) => r,
+                    Err(sc) => {
+                        cluster.record_outcome(&l2.peer, None, t_hedge.elapsed(), body.len() as u64, 0, true);
+                        return Err(sc);
+                    }
+                };
                 cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
+                if let Some(ref sc) = l2.set_sticky_cookie
+                    && let Ok(hv) = HeaderValue::from_str(sc)
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
                 ctx.upstream_addr = Some(l2.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t_hedge.elapsed().as_secs_f64());
@@ -1738,6 +1818,11 @@ async fn execute_hedged_cluster_request(
         (res2, l2) = &mut hedge_fut => {
             if let Ok(mut resp) = res2 {
                 cluster.record_outcome(&l2.peer, Some(resp.status().as_u16()), t_hedge.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
+                if let Some(ref sc) = l2.set_sticky_cookie
+                    && let Ok(hv) = HeaderValue::from_str(sc)
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
                 resp.headers_mut().insert(
                     HeaderName::from_static("x-envoy-hedged"),
                     HeaderValue::from_static("true"),
@@ -1747,9 +1832,21 @@ async fn execute_hedged_cluster_request(
                 ctx.upstream_response_time_secs = Some(t_hedge.elapsed().as_secs_f64());
                 Ok(resp)
             } else {
+                cluster.record_outcome(&l2.peer, None, t_hedge.elapsed(), body.len() as u64, 0, true);
                 let (res1, l1) = primary_fut.await;
-                let resp = res1?;
+                let mut resp = match res1 {
+                    Ok(r) => r,
+                    Err(sc) => {
+                        cluster.record_outcome(&l1.peer, None, t0.elapsed(), body.len() as u64, 0, true);
+                        return Err(sc);
+                    }
+                };
                 cluster.record_outcome(&l1.peer, Some(resp.status().as_u16()), t0.elapsed(), body.len() as u64, resp.body().size_hint().exact().unwrap_or(0), false);
+                if let Some(ref sc) = l1.set_sticky_cookie
+                    && let Ok(hv) = HeaderValue::from_str(sc)
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
                 ctx.upstream_addr = Some(l1.peer.address.clone());
                 ctx.upstream_status = Some(resp.status().as_u16());
                 ctx.upstream_response_time_secs = Some(t0.elapsed().as_secs_f64());
@@ -1826,10 +1923,13 @@ async fn send_streaming_backend_request(
     }
 
     if target.is_tls {
-        let sni_host = loc
-            .proxy_ssl_name
-            .as_deref()
-            .unwrap_or_else(|| peer_addr.split(':').next().unwrap_or("localhost"));
+        let sni_host = loc.proxy_ssl_name.as_deref().unwrap_or_else(|| {
+            let stripped = servu_core::variables::strip_host_port(peer_addr);
+            stripped
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(stripped)
+        });
         let server_name = ServerName::try_from(sni_host.to_owned())
             .unwrap_or_else(|_| ServerName::try_from("localhost".to_owned()).expect("localhost"));
         let tls_cfg = if loc.proxy_ssl_verify {
@@ -2022,7 +2122,9 @@ async fn maybe_apply_sub_filters(
     }
 
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = collect_body_bytes(body).await else {
+    let Ok(bytes) =
+        crate::body::collect_body_bytes_limited(body, MAX_TRANSFORM_BUFFER_BYTES as usize).await
+    else {
         return Response::from_parts(parts, empty_body());
     };
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
@@ -2068,19 +2170,37 @@ fn build_outbound_headers(
 ) -> HeaderMap {
     let mut hdrs = ctx.headers.clone();
 
-    if !keep_upgrade {
-        for hop in [
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ] {
-            hdrs.remove(hop);
+    // Strip RFC 9110 §7.6.1 Connection-nominated hop-by-hop headers first
+    let nominated: Vec<String> = hdrs
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    for name in nominated {
+        if keep_upgrade && name == "upgrade" {
+            continue;
         }
+        hdrs.remove(name.as_str());
+    }
+
+    for hop in [
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+    ] {
+        hdrs.remove(hop);
+    }
+    if !keep_upgrade {
+        hdrs.remove(header::CONNECTION);
+        hdrs.remove(header::UPGRADE);
+    } else {
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     }
 
     if state.config.http.option_forwardfor {
@@ -2093,8 +2213,8 @@ fn build_outbound_headers(
             hdrs.insert(HeaderName::from_static("x-forwarded-for"), hv);
         }
         if let Ok(hv) = HeaderValue::from_str(&client_ip) {
-            hdrs.entry(HeaderName::from_static("x-real-ip"))
-                .or_insert(hv);
+            // Unconditionally overwrite X-Real-IP to prevent client IP spoofing
+            hdrs.insert(HeaderName::from_static("x-real-ip"), hv);
         }
     }
 
@@ -2151,6 +2271,32 @@ fn build_outbound_headers(
 }
 
 fn strip_hidden_upstream_headers(loc: &LocationConfig, resp: &mut Response<ServuBody>) {
+    // Strip hop-by-hop headers from upstream responses (RFC 9110 §7.6.1 / RFC 9113 §8.2.2)
+    let nominated: Vec<String> = resp
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    for name in nominated {
+        resp.headers_mut().remove(name.as_str());
+    }
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        resp.headers_mut().remove(hop);
+    }
+
     for h in &loc.proxy_hide_headers {
         if !loc
             .proxy_pass_headers
@@ -2412,7 +2558,7 @@ async fn maybe_gzip_compress(
     let accepts_gzip = req_headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ae| ae.contains("gzip"));
+        .is_some_and(client_accepts_gzip);
     if !accepts_gzip {
         return resp;
     }
@@ -2465,15 +2611,59 @@ async fn maybe_gzip_compress(
         if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
             parts.headers.insert(header::CONTENT_LENGTH, hv);
         }
+        // RFC 9110 §8.8.3: weaken strong ETag when applying content coding
+        if let Some(etag_val) = parts
+            .headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            && !etag_val.starts_with("W/")
+            && let Ok(weak) = HeaderValue::from_str(&format!("W/{etag_val}"))
+        {
+            parts.headers.insert(header::ETAG, weak);
+        }
         if state.config.http.gzip_vary {
-            parts
+            let already_has_ae = parts
                 .headers
-                .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|s| {
+                    s.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("accept-encoding"))
+                });
+            if !already_has_ae {
+                parts
+                    .headers
+                    .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
         }
         return Response::from_parts(parts, full_body(compressed));
     }
 
     Response::from_parts(parts, full_body(raw_bytes))
+}
+
+fn client_accepts_gzip(ae: &str) -> bool {
+    for part in ae.split(',') {
+        let mut segs = part.split(';');
+        let encoding = segs.next().unwrap_or("").trim();
+        if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+            continue;
+        }
+        let mut q: f32 = 1.0;
+        for param in segs {
+            if let Some(qv) = param.trim().strip_prefix("q=")
+                && let Ok(parsed) = qv.trim().parse::<f32>()
+            {
+                q = parsed;
+            }
+        }
+        if q > 0.0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn update_ctx_uri(ctx: &mut RequestContext, new_target: &str) {

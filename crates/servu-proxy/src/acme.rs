@@ -58,6 +58,16 @@ struct AcmeChallenge {
     token: String,
 }
 
+/// Validate an RFC 8555 HTTP-01 challenge token (base64url characters only, no path separators).
+#[inline]
+pub fn is_valid_acme_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Pure-Rust ACME v2 client instance bound to a single `acme_client` configuration block.
 #[derive(Debug)]
 pub struct AcmeClient {
@@ -156,16 +166,17 @@ impl AcmeClient {
         let req = builder
             .body(Full::new(body))
             .map_err(|e| ServuError::Tls(format!("ACME request build error: {e}")))?;
-        let resp = tokio::time::timeout(Duration::from_secs(15), self.http_client.request(req))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let resp = tokio::time::timeout_at(deadline, self.http_client.request(req))
             .await
             .map_err(|_| ServuError::Tls(format!("ACME request to '{url}' timed out")))?
             .map_err(|e| ServuError::Tls(format!("ACME HTTP error for '{url}': {e}")))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let data = resp
-            .into_body()
-            .collect()
+        let limited = http_body_util::Limited::new(resp.into_body(), 4 * 1024 * 1024);
+        let data = tokio::time::timeout_at(deadline, limited.collect())
             .await
+            .map_err(|_| ServuError::Tls(format!("ACME response body read for '{url}' timed out")))?
             .map_err(|e| ServuError::Tls(format!("ACME response body read failed: {e}")))?
             .to_bytes();
         Ok((status, headers, data))
@@ -296,6 +307,12 @@ impl AcmeClient {
                 .iter()
                 .find(|c| c.kind == "http-01")
                 .ok_or_else(|| ServuError::Tls("ACME authz has no http-01 challenge".into()))?;
+            if !is_valid_acme_token(&http01.token) {
+                return Err(ServuError::Tls(format!(
+                    "ACME server returned invalid HTTP-01 token '{}'",
+                    http01.token
+                )));
+            }
             let key_auth = format!("{}.{thumbprint}", http01.token);
             let token_path = challenges_dir.join(&http01.token);
             fs::write(&token_path, key_auth.as_bytes()).map_err(|e| {
@@ -320,7 +337,8 @@ impl AcmeClient {
             }
 
             // Poll authorization status
-            for _ in 0..10 {
+            let mut authz_valid = false;
+            for _ in 0..30 {
                 let poll_jws = self.sign_jws(authz_url, &nonce, Some(&account_kid), None);
                 let (_, hdrs, body) = self
                     .http_req(
@@ -335,15 +353,22 @@ impl AcmeClient {
                 }
                 if let Ok(a) = serde_json::from_slice::<AcmeAuthzResponse>(&body) {
                     if a.status == "valid" {
+                        authz_valid = true;
                         break;
                     }
                     if a.status == "invalid" {
+                        let _ = fs::remove_file(&token_path);
                         return Err(ServuError::Tls("ACME HTTP-01 challenge failed".into()));
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             let _ = fs::remove_file(&token_path);
+            if !authz_valid {
+                return Err(ServuError::Tls(
+                    "ACME HTTP-01 authorization timed out before becoming valid".into(),
+                ));
+            }
         }
 
         // 5. Generate CSR & finalize order
@@ -428,10 +453,30 @@ impl AcmeClient {
 }
 
 fn persist_cert_files(state_dir: &Path, primary: &str, cert_pem: &[u8], key_pem: &[u8]) {
-    let dir = state_dir.join(primary);
+    let safe_name: String = primary
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        return;
+    }
+    let dir = state_dir.join(safe_name);
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join("fullchain.pem"), cert_pem);
-        let _ = fs::write(dir.join("privkey.pem"), key_pem);
+        let key_path = dir.join("privkey.pem");
+        if fs::write(&key_path, key_pem).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
