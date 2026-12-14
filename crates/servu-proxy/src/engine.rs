@@ -26,8 +26,8 @@ use rand::Rng;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use servu_api::{
-    ApiContext, handle_angie_status, handle_haproxy_stats, handle_nginx_plus_api,
-    handle_prometheus_metrics, handle_stub_status,
+    ApiContext, RuntimeConfigController, handle_angie_status, handle_haproxy_stats,
+    handle_nginx_plus_api_async, handle_prometheus_metrics, handle_stub_status,
 };
 use servu_cache::{CacheLookup, CacheManager, CachedResponse, resolve_cache_ttl};
 use servu_config::{
@@ -71,6 +71,7 @@ pub struct ProxyRuntimeState {
     pub max_body_limit: usize,
     pub server_header_value: Option<HeaderValue>,
     pub access_loggers: Mutex<HashMap<PathBuf, Arc<Mutex<File>>>>,
+    pub controller: Option<Arc<dyn RuntimeConfigController>>,
 }
 
 impl ProxyRuntimeState {
@@ -132,7 +133,15 @@ impl ProxyRuntimeState {
             max_body_limit,
             server_header_value,
             access_loggers: Mutex::new(HashMap::new()),
+            controller: None,
         })
+    }
+
+    pub fn with_controller(mut self_arc: Arc<Self>, ctrl: Arc<dyn RuntimeConfigController>) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self_arc) {
+            inner.controller = Some(ctrl);
+        }
+        self_arc
     }
 
     pub fn api_context(&self) -> ApiContext {
@@ -143,6 +152,7 @@ impl ProxyRuntimeState {
             caches: Arc::clone(&self.caches),
             security: Arc::clone(&self.security),
             keyvals: Arc::clone(&self.keyvals),
+            controller: self.controller.clone(),
         }
     }
 
@@ -880,14 +890,18 @@ fn execute_location<'a>(
                         Ok(b) => b,
                         Err(sc) => return build_error_page(sc, &state.config.http.server_tokens),
                     };
-                    bytes_resp_to_streaming(handle_nginx_plus_api(
-                        &api_ctx,
-                        &cfg.pattern,
-                        &ctx.method,
-                        ctx.uri.path(),
-                        &req_bytes,
-                        *write,
-                    ))
+                    bytes_resp_to_streaming(
+                        handle_nginx_plus_api_async(
+                            &api_ctx,
+                            &cfg.pattern,
+                            &ctx.method,
+                            ctx.uri.path(),
+                            ctx.uri.query(),
+                            &req_bytes,
+                            *write,
+                        )
+                        .await,
+                    )
                 }
                 SpecialHandler::PrometheusMetrics => {
                     bytes_resp_to_streaming(handle_prometheus_metrics(&api_ctx))

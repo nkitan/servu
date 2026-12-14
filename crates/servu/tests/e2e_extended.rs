@@ -683,3 +683,231 @@ async fn acme_v2_issuance_and_ocsp_stapling_resolver() {
     // Verify OCSP stapling hot-update attaches DER bytes cleanly
     resolver.update_ocsp_for_domain("acme.test", vec![0x30, 0x03, 0x0a, 0x01, 0x00]);
 }
+
+fn http_req(port: u16, method: &str, path: &str, host: &str, body: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = if body.is_empty() {
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+fn spawn_simple_http_backend(body: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = [0_u8; 1024];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn live_api_config_tweaks_without_restart() {
+    let port = free_port();
+    let port2 = free_port();
+    let be_port = spawn_simple_http_backend("from-dyn-backend");
+
+    let _srv = LiveServu::start(Some(port), |d| {
+        format!(
+            "pid {d}/pid;\nevents {{}}\nhttp {{\n  access_log off;\n  server {{\n    listen 127.0.0.1:{port};\n    location /api/ {{ api write=on; }}\n    location / {{ return 200 v1; }}\n  }}\n}}\n",
+            d = d.display()
+        )
+    });
+
+    assert!(http_req(port, "GET", "/", "localhost", "").ends_with("v1"));
+
+    // 1. Inspect current config as JSON and .conf
+    let cfg_json = http_req(port, "GET", "/api/9/servu/config", "localhost", "");
+    assert!(cfg_json.contains("200 OK"), "{cfg_json}");
+    assert!(cfg_json.contains("servers"), "{cfg_json}");
+
+    let cfg_conf = http_req(port, "GET", "/api/9/servu/config?format=conf", "localhost", "");
+    assert!(cfg_conf.contains("200 OK"), "{cfg_conf}");
+    assert!(cfg_conf.contains("server {"), "{cfg_conf}");
+
+    // 2. Create a brand-new upstream cluster on the fly
+    let up_body = format!(
+        r#"{{"name":"dyn_be","servers":[{{"address":"127.0.0.1:{be_port}"}}]}}"#
+    );
+    let up_res = http_req(port, "POST", "/api/9/servu/http/upstreams", "localhost", &up_body);
+    assert!(up_res.contains("201 Created"), "{up_res}");
+
+    // 3. Add a new location routing /dyn/ to dyn_be without restart
+    let loc_body = r#"{"pattern":"/dyn/","proxy_pass":"http://dyn_be"}"#;
+    let loc_res = http_req(
+        port,
+        "POST",
+        "/api/9/servu/http/servers/0/locations",
+        "localhost",
+        loc_body,
+    );
+    assert!(loc_res.contains("201 Created"), "{loc_res}");
+    let dyn_resp = http_req(port, "GET", "/dyn/", "localhost", "");
+    assert!(dyn_resp.ends_with("from-dyn-backend"), "{dyn_resp}");
+
+    // 4. Patch the location on the fly to inject a response header
+    let patch_body = r#"{"add_headers":[{"name":"X-Tweaked","value_template":"yes","always":true}]}"#;
+    let patch_res = http_req(
+        port,
+        "PATCH",
+        "/api/9/servu/http/servers/0/locations/2",
+        "localhost",
+        patch_body,
+    );
+    assert!(patch_res.contains("200 OK"), "{patch_res}");
+    let tweaked_resp = http_req(port, "GET", "/dyn/", "localhost", "");
+    assert!(
+        tweaked_resp.to_ascii_lowercase().contains("x-tweaked: yes"),
+        "{tweaked_resp}"
+    );
+
+    // 5. Add a brand-new HTTP server on a new port without restart
+    let srv_body = format!(
+        r#"{{"listens":[{{"addr":"127.0.0.1:{port2}"}}],"locations":[{{"pattern":"/","return_action":{{"status":200,"body_or_url":"port2-live"}}}}]}}"#
+    );
+    let srv_res = http_req(port, "POST", "/api/9/servu/http/servers", "localhost", &srv_body);
+    assert!(srv_res.contains("201 Created"), "{srv_res}");
+    let p2_resp = http_req(port2, "GET", "/", "localhost", "");
+    assert!(p2_resp.ends_with("port2-live"), "{p2_resp}");
+
+    // 6. Delete the second server on the fly
+    let del_res = http_req(port, "DELETE", "/api/9/servu/http/servers/1", "localhost", "");
+    assert!(del_res.contains("200 OK"), "{del_res}");
+}
+
+#[test]
+fn podman_docker_config_generation_and_live_sync() {
+    let be_port = spawn_simple_http_backend("hello-from-podman-container");
+    let proxy_port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("podman.sock");
+
+    let containers_json = serde_json::json!([
+        {
+            "Id": "pod-123456",
+            "Names": ["/web-pod"],
+            "Image": "docker.io/library/nginx:alpine",
+            "State": "running",
+            "Labels": {
+                "servu.enable": "true",
+                "servu.host": "pod.local",
+                "servu.port": be_port.to_string(),
+                "servu.weight": "2"
+            },
+            "NetworkSettings": {
+                "Networks": {
+                    "podman": {
+                        "IPAddress": "127.0.0.1"
+                    }
+                }
+            }
+        }
+    ])
+    .to_string();
+
+    // Mock Podman/Docker Unix socket server
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let body = containers_json.clone();
+            thread::spawn(move || {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    // 1. Test CLI direct generation: `servu --from-podman=unix://<sock>`
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_servu"))
+        .arg(format!("--from-podman=unix://{}", sock_path.display()))
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let generated_conf = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(generated_conf.contains("upstream docker_pod_local"), "{generated_conf}");
+    assert!(generated_conf.contains("server_name pod.local;"), "{generated_conf}");
+    assert!(
+        generated_conf.contains(&format!("127.0.0.1:{be_port}")),
+        "{generated_conf}"
+    );
+    servu_config::compile_str(&generated_conf, Path::new(".")).expect("generated conf must compile");
+
+    // 2. Start live servu with docker_socket and test API generate, sync, and live container override
+    let _srv = LiveServu::start(Some(proxy_port), |d| {
+        format!(
+            "pid {d}/pid;\ndocker_socket unix://{sock};\ndocker_watch off;\ndocker_default_listen 127.0.0.1:{proxy_port};\nevents {{}}\nhttp {{\n  access_log off;\n  server {{\n    listen 127.0.0.1:{proxy_port};\n    location /api/ {{ api write=on; }}\n    location / {{ return 200 fallback; }}\n  }}\n}}\n",
+            d = d.display(),
+            sock = sock_path.display(),
+        )
+    });
+
+    let gen_resp = http_req(
+        proxy_port,
+        "POST",
+        "/api/9/servu/containers/generate",
+        "localhost",
+        "{}",
+    );
+    assert!(gen_resp.contains("200 OK"), "{gen_resp}");
+    assert!(gen_resp.contains("web-pod"), "{gen_resp}");
+
+    let sync_resp = http_req(
+        proxy_port,
+        "POST",
+        "/api/9/servu/containers/sync",
+        "localhost",
+        "{}",
+    );
+    assert!(sync_resp.contains("200 OK"), "{sync_resp}");
+
+    // Route traffic to the synced container!
+    let proxied = http_req(proxy_port, "GET", "/", "pod.local", "");
+    assert!(proxied.ends_with("hello-from-podman-container"), "{proxied}");
+
+    // Tweak the container on the fly via API without restart
+    let ov_resp = http_req(
+        proxy_port,
+        "PATCH",
+        "/api/9/servu/containers/web-pod",
+        "localhost",
+        r#"{"add_headers":{"X-Container-Tweaked":"live"}}"#,
+    );
+    assert!(ov_resp.contains("200 OK"), "{ov_resp}");
+
+    let tweaked = http_req(proxy_port, "GET", "/", "pod.local", "");
+    assert!(
+        tweaked
+            .to_ascii_lowercase()
+            .contains("x-container-tweaked: live"),
+        "{tweaked}"
+    );
+}

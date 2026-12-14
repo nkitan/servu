@@ -6,6 +6,9 @@
 //! - Classic NGINX `stub_status` text output
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,15 +16,56 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use http::{Method, Response, StatusCode, header};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servu_cache::CacheManager;
-use servu_config::{ServuConfig, UpstreamServerConfig};
+use servu_config::{
+    HttpServerConfig, ListenConfig, LocationConfig, ServuConfig, StreamServerConfig,
+    UpstreamConfig, UpstreamServerConfig,
+};
 use servu_core::net::parse_duration;
 use servu_core::telemetry::TelemetryRegistry;
 use servu_core::variables::KeyValStore;
 use servu_security::SecurityManager;
 use servu_upstream::{PeerPatch, UpstreamCluster, UpstreamManager};
+
+/// Boxed `Send` future for async runtime control-plane operations.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Summary returned when a live configuration change is applied without restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigApplyResult {
+    pub generation: u64,
+    pub http_servers: usize,
+    pub http_upstreams: usize,
+    pub stream_servers: usize,
+}
+
+/// Optional parameters for `/api/9/servu/containers/{generate|sync}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContainerSyncPayload {
+    pub socket: Option<String>,
+    pub exposed_by_default: Option<bool>,
+    pub network: Option<String>,
+}
+
+/// Live runtime controller enabling zero-restart config tweaks and Docker/Podman sync.
+pub trait RuntimeConfigController: Send + Sync + std::fmt::Debug {
+    fn current_config(&self) -> Arc<ServuConfig>;
+    fn apply_config(&self, new_config: ServuConfig) -> BoxFuture<'_, Result<ConfigApplyResult, String>>;
+    fn reload_from_disk(&self) -> BoxFuture<'_, Result<ConfigApplyResult, String>>;
+    fn render_conf(&self, cfg: &ServuConfig) -> String;
+    fn list_containers(&self) -> BoxFuture<'_, Result<Value, String>>;
+    fn generate_containers(&self, req: ContainerSyncPayload)
+        -> BoxFuture<'_, Result<Value, String>>;
+    fn sync_containers(&self, req: ContainerSyncPayload) -> BoxFuture<'_, Result<Value, String>>;
+    fn patch_container_override(
+        &self,
+        id_or_name: String,
+        patch: Value,
+    ) -> BoxFuture<'_, Result<Value, String>>;
+}
 
 /// Shared control-plane state exposed to management & metrics endpoints.
 #[derive(Debug, Clone)]
@@ -32,6 +76,7 @@ pub struct ApiContext {
     pub caches: Arc<CacheManager>,
     pub security: Arc<SecurityManager>,
     pub keyvals: Arc<KeyValStore>,
+    pub controller: Option<Arc<dyn RuntimeConfigController>>,
 }
 
 /// JSON payload for `POST /api/9/http/upstreams/{name}/servers`.
@@ -365,8 +410,53 @@ pub fn handle_angie_status(
     json_response(StatusCode::OK, cursor)
 }
 
-/// Handle NGINX Plus `/api/...` read and dynamic write operations.
+/// Handle NGINX Plus `/api/...` read and dynamic write operations (synchronous subset).
 pub fn handle_nginx_plus_api(
+    ctx: &ApiContext,
+    location_prefix: &str,
+    method: &Method,
+    uri_path: &str,
+    body: &[u8],
+    write_enabled: bool,
+) -> Response<Bytes> {
+    handle_nginx_plus_api_sync_inner(ctx, location_prefix, method, uri_path, body, write_enabled)
+}
+
+/// Handle NGINX Plus `/api/...` and Servu live control-plane `/api/9/servu/...` operations.
+pub async fn handle_nginx_plus_api_async(
+    ctx: &ApiContext,
+    location_prefix: &str,
+    method: &Method,
+    uri_path: &str,
+    query: Option<&str>,
+    body: &[u8],
+    write_enabled: bool,
+) -> Response<Bytes> {
+    let rel = uri_path
+        .strip_prefix(location_prefix)
+        .unwrap_or(uri_path)
+        .trim_matches('/');
+
+    if !rel.is_empty() {
+        let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some((&ver_str, rest)) = segments.split_first()
+            && ver_str.parse::<u8>().ok().is_some_and(|v| (1..=9).contains(&v))
+            && rest.first() == Some(&"servu")
+        {
+            if *method != Method::GET && !write_enabled {
+                return json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": { "status": 405, "text": "API write mode disabled (set 'api write=on;')", "code": "MethodDisabled" } }),
+                );
+            }
+            return handle_servu_live_api(ctx, method, &rest[1..], query, body).await;
+        }
+    }
+
+    handle_nginx_plus_api_sync_inner(ctx, location_prefix, method, uri_path, body, write_enabled)
+}
+
+fn handle_nginx_plus_api_sync_inner(
     ctx: &ApiContext,
     location_prefix: &str,
     method: &Method,
@@ -477,6 +567,631 @@ pub fn handle_nginx_plus_api(
         }
     }
     json_response(StatusCode::OK, cursor)
+}
+
+fn json_merge_patch(target: &mut Value, patch: Value) {
+    match (target, patch) {
+        (Value::Object(t_map), Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                if v.is_null() {
+                    t_map.remove(&k);
+                } else {
+                    let entry = t_map.entry(k).or_insert(Value::Null);
+                    json_merge_patch(entry, v);
+                }
+            }
+        }
+        (t, p) => *t = p,
+    }
+}
+
+fn merge_onto_default<T: Default + Serialize + DeserializeOwned>(
+    patch: Value,
+) -> Result<T, String> {
+    let mut base = serde_json::to_value(T::default()).map_err(|e| e.to_string())?;
+    json_merge_patch(&mut base, patch);
+    serde_json::from_value(base).map_err(|e| format!("invalid config payload: {e}"))
+}
+
+fn parse_http_server_patch(mut patch: Value) -> Result<HttpServerConfig, String> {
+    if let Some(obj) = patch.as_object_mut() {
+        if let Some(Value::Array(listens)) = obj.get_mut("listens") {
+            for l in listens.iter_mut() {
+                let mut base = serde_json::to_value(ListenConfig::default()).map_err(|e| e.to_string())?;
+                json_merge_patch(&mut base, l.clone());
+                *l = base;
+            }
+        }
+        if let Some(Value::Array(locs)) = obj.get_mut("locations") {
+            for loc in locs.iter_mut() {
+                let mut base =
+                    serde_json::to_value(LocationConfig::default()).map_err(|e| e.to_string())?;
+                json_merge_patch(&mut base, loc.clone());
+                *loc = base;
+            }
+        }
+    }
+    merge_onto_default(patch)
+}
+
+fn parse_stream_server_patch(mut patch: Value) -> Result<StreamServerConfig, String> {
+    if let Some(obj) = patch.as_object_mut()
+        && let Some(Value::Array(listens)) = obj.get_mut("listens")
+    {
+        for l in listens.iter_mut() {
+            let mut base =
+                serde_json::to_value(ListenConfig::default()).map_err(|e| e.to_string())?;
+            json_merge_patch(&mut base, l.clone());
+            *l = base;
+        }
+    }
+    merge_onto_default(patch)
+}
+
+async fn handle_servu_live_api(
+    ctx: &ApiContext,
+    method: &Method,
+    rest: &[&str],
+    query: Option<&str>,
+    body: &[u8],
+) -> Response<Bytes> {
+    let Some(ref ctrl) = ctx.controller else {
+        return json_response(
+            StatusCode::NOT_IMPLEMENTED,
+            &json!({ "error": "LiveRuntimeControllerUnavailable" }),
+        );
+    };
+
+    if rest.is_empty() {
+        return json_response(
+            StatusCode::OK,
+            &json!(["config", "http", "stream", "containers"]),
+        );
+    }
+
+    match rest[0] {
+        "config" => handle_servu_config_api(ctrl.as_ref(), method, &rest[1..], query, body).await,
+        "http" => handle_servu_http_api(ctrl.as_ref(), method, &rest[1..], body).await,
+        "stream" => handle_servu_stream_api(ctrl.as_ref(), method, &rest[1..], body).await,
+        "containers" => handle_servu_containers_api(ctrl.as_ref(), method, &rest[1..], body).await,
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "PathNotFound" }),
+        ),
+    }
+}
+
+async fn handle_servu_config_api(
+    ctrl: &dyn RuntimeConfigController,
+    method: &Method,
+    rest: &[&str],
+    query: Option<&str>,
+    body: &[u8],
+) -> Response<Bytes> {
+    if rest == ["reload"] {
+        if *method != Method::POST {
+            return json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "MethodNotAllowed" }),
+            );
+        }
+        return match ctrl.reload_from_disk().await {
+            Ok(res) => json_response(StatusCode::OK, &serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    if !rest.is_empty() {
+        return json_response(StatusCode::NOT_FOUND, &json!({ "error": "PathNotFound" }));
+    }
+
+    match *method {
+        Method::GET => {
+            let cfg = ctrl.current_config();
+            let want_conf = query.is_some_and(|q| {
+                q.split('&').any(|p| p.eq_ignore_ascii_case("format=conf"))
+            });
+            if want_conf {
+                text_response(
+                    StatusCode::OK,
+                    "text/plain; charset=utf-8",
+                    ctrl.render_conf(&cfg),
+                )
+            } else {
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(cfg.as_ref()).unwrap_or(Value::Null),
+                )
+            }
+        }
+        Method::PUT => {
+            let trimmed = std::str::from_utf8(body).unwrap_or_default().trim();
+            let new_cfg = if trimmed.starts_with('{') {
+                match serde_json::from_str::<ServuConfig>(trimmed) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid ServuConfig JSON: {e}") }),
+                        );
+                    }
+                }
+            } else {
+                let base_dir = ctrl
+                    .current_config()
+                    .root_file
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                match servu_config::compile_str(trimmed, &base_dir) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("config compile failed: {e}") }),
+                        );
+                    }
+                }
+            };
+            match ctrl.apply_config(new_cfg).await {
+                Ok(res) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        Method::PATCH => {
+            let Ok(patch) = serde_json::from_slice::<Value>(body) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidPatchJson" }),
+                );
+            };
+            let cur = ctrl.current_config();
+            let Ok(mut base) = serde_json::to_value(cur.as_ref()) else {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": "SerializeFailed" }),
+                );
+            };
+            json_merge_patch(&mut base, patch);
+            let new_cfg: ServuConfig = match serde_json::from_value(base) {
+                Ok(c) => c,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("patched config invalid: {e}") }),
+                    );
+                }
+            };
+            match ctrl.apply_config(new_cfg).await {
+                Ok(res) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        _ => json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({ "error": "MethodNotAllowed" }),
+        ),
+    }
+}
+
+async fn handle_servu_http_api(
+    ctrl: &dyn RuntimeConfigController,
+    method: &Method,
+    rest: &[&str],
+    body: &[u8],
+) -> Response<Bytes> {
+    let mut cfg = (*ctrl.current_config()).clone();
+    match rest {
+        ["servers"] => match *method {
+            Method::GET => json_response(
+                StatusCode::OK,
+                &serde_json::to_value(&cfg.http.servers).unwrap_or(Value::Null),
+            ),
+            Method::POST => {
+                let srv = if let Ok(v) = serde_json::from_slice::<Value>(body) {
+                    match parse_http_server_patch(v) {
+                        Ok(s) => s,
+                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                } else {
+                    let snippet = format!(
+                        "events {{}} http {{ {} }}",
+                        String::from_utf8_lossy(body)
+                    );
+                    match servu_config::compile_str(&snippet, Path::new(".")) {
+                        Ok(mut parsed) if !parsed.http.servers.is_empty() => {
+                            parsed.http.servers.remove(0)
+                        }
+                        Ok(_) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                &json!({ "error": "no server block found" }),
+                            );
+                        }
+                        Err(e) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                &json!({ "error": e.to_string() }),
+                            );
+                        }
+                    }
+                };
+                cfg.http.servers.push(srv);
+                let idx = cfg.http.servers.len() - 1;
+                match ctrl.apply_config(cfg).await {
+                    Ok(res) => json_response(
+                        StatusCode::CREATED,
+                        &json!({ "index": idx, "applied": res }),
+                    ),
+                    Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                }
+            }
+            _ => json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "MethodNotAllowed" }),
+            ),
+        },
+        ["servers", idx_str] => {
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
+            };
+            if idx >= cfg.http.servers.len() {
+                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "ServerNotFound" }));
+            }
+            match *method {
+                Method::GET => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(&cfg.http.servers[idx]).unwrap_or(Value::Null),
+                ),
+                Method::PUT => {
+                    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "InvalidJsonBody" }),
+                        );
+                    };
+                    let srv = match parse_http_server_patch(v) {
+                        Ok(s) => s,
+                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    };
+                    cfg.http.servers[idx] = srv;
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "index": idx, "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                Method::PATCH => {
+                    let Ok(patch) = serde_json::from_slice::<Value>(body) else {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "InvalidPatchJson" }),
+                        );
+                    };
+                    let mut base = serde_json::to_value(&cfg.http.servers[idx]).unwrap_or(Value::Null);
+                    json_merge_patch(&mut base, patch);
+                    let updated: HttpServerConfig = match serde_json::from_value(base) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                &json!({ "error": format!("invalid server patch: {e}") }),
+                            );
+                        }
+                    };
+                    cfg.http.servers[idx] = updated;
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "index": idx, "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                Method::DELETE => {
+                    cfg.http.servers.remove(idx);
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": idx, "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                _ => json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": "MethodNotAllowed" }),
+                ),
+            }
+        }
+        ["servers", idx_str, "locations"] => {
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
+            };
+            if idx >= cfg.http.servers.len() {
+                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "ServerNotFound" }));
+            }
+            match *method {
+                Method::GET => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(&cfg.http.servers[idx].locations).unwrap_or(Value::Null),
+                ),
+                Method::POST => {
+                    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "InvalidJsonBody" }),
+                        );
+                    };
+                    let loc: LocationConfig = match merge_onto_default(v) {
+                        Ok(l) => l,
+                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    };
+                    cfg.http.servers[idx].locations.push(loc);
+                    let loc_idx = cfg.http.servers[idx].locations.len() - 1;
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(
+                            StatusCode::CREATED,
+                            &json!({ "server_index": idx, "location_index": loc_idx, "applied": res }),
+                        ),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                _ => json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": "MethodNotAllowed" }),
+                ),
+            }
+        }
+        ["servers", idx_str, "locations", loc_idx_str] => {
+            let (Ok(idx), Ok(loc_idx)) = (idx_str.parse::<usize>(), loc_idx_str.parse::<usize>()) else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
+            };
+            if idx >= cfg.http.servers.len() || loc_idx >= cfg.http.servers[idx].locations.len() {
+                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "LocationNotFound" }));
+            }
+            match *method {
+                Method::PATCH => {
+                    let Ok(patch) = serde_json::from_slice::<Value>(body) else {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "InvalidPatchJson" }),
+                        );
+                    };
+                    let mut base = serde_json::to_value(&cfg.http.servers[idx].locations[loc_idx])
+                        .unwrap_or(Value::Null);
+                    json_merge_patch(&mut base, patch);
+                    let updated: LocationConfig = match serde_json::from_value(base) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                &json!({ "error": format!("invalid location patch: {e}") }),
+                            );
+                        }
+                    };
+                    cfg.http.servers[idx].locations[loc_idx] = updated;
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                Method::DELETE => {
+                    cfg.http.servers[idx].locations.remove(loc_idx);
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": loc_idx, "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                _ => json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": "MethodNotAllowed" }),
+                ),
+            }
+        }
+        ["upstreams"] => match *method {
+            Method::GET => json_response(
+                StatusCode::OK,
+                &serde_json::to_value(&cfg.http.upstreams).unwrap_or(Value::Null),
+            ),
+            Method::POST => {
+                let Ok(mut v) = serde_json::from_slice::<Value>(body) else {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "InvalidJsonBody" }),
+                    );
+                };
+                if let Some(obj) = v.as_object_mut()
+                    && let Some(Value::Array(servers)) = obj.get_mut("servers")
+                {
+                    for s in servers.iter_mut() {
+                        if let Some(addr) = s.get("address").and_then(Value::as_str) {
+                            let mut base = serde_json::to_value(UpstreamServerConfig::new(addr))
+                                .unwrap_or(Value::Null);
+                            json_merge_patch(&mut base, s.clone());
+                            *s = base;
+                        }
+                    }
+                }
+                let up: UpstreamConfig = match merge_onto_default(v) {
+                    Ok(u) => u,
+                    Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                };
+                if up.name.trim().is_empty() {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "upstream name is required" }),
+                    );
+                }
+                let name = up.name.clone();
+                cfg.http.upstreams.insert(name.clone(), up);
+                match ctrl.apply_config(cfg).await {
+                    Ok(res) => json_response(
+                        StatusCode::CREATED,
+                        &json!({ "upstream": name, "applied": res }),
+                    ),
+                    Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                }
+            }
+            _ => json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "MethodNotAllowed" }),
+            ),
+        },
+        ["upstreams", name] => match *method {
+            Method::DELETE => {
+                if cfg.http.upstreams.remove(*name).is_none() {
+                    return json_response(
+                        StatusCode::NOT_FOUND,
+                        &json!({ "error": "UpstreamNotFound" }),
+                    );
+                }
+                match ctrl.apply_config(cfg).await {
+                    Ok(res) => json_response(
+                        StatusCode::OK,
+                        &json!({ "deleted": name, "applied": res }),
+                    ),
+                    Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                }
+            }
+            _ => json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "MethodNotAllowed" }),
+            ),
+        },
+        _ => json_response(StatusCode::NOT_FOUND, &json!({ "error": "PathNotFound" })),
+    }
+}
+
+async fn handle_servu_stream_api(
+    ctrl: &dyn RuntimeConfigController,
+    method: &Method,
+    rest: &[&str],
+    body: &[u8],
+) -> Response<Bytes> {
+    let mut cfg = (*ctrl.current_config()).clone();
+    match rest {
+        ["servers"] => match *method {
+            Method::GET => json_response(
+                StatusCode::OK,
+                &serde_json::to_value(&cfg.stream.servers).unwrap_or(Value::Null),
+            ),
+            Method::POST => {
+                let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "InvalidJsonBody" }),
+                    );
+                };
+                let srv = match parse_stream_server_patch(v) {
+                    Ok(s) => s,
+                    Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                };
+                cfg.stream.servers.push(srv);
+                let idx = cfg.stream.servers.len() - 1;
+                match ctrl.apply_config(cfg).await {
+                    Ok(res) => json_response(
+                        StatusCode::CREATED,
+                        &json!({ "index": idx, "applied": res }),
+                    ),
+                    Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                }
+            }
+            _ => json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "MethodNotAllowed" }),
+            ),
+        },
+        ["servers", idx_str] => {
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
+            };
+            if idx >= cfg.stream.servers.len() {
+                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "StreamServerNotFound" }));
+            }
+            match *method {
+                Method::DELETE => {
+                    cfg.stream.servers.remove(idx);
+                    match ctrl.apply_config(cfg).await {
+                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": idx, "applied": res })),
+                        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    }
+                }
+                _ => json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": "MethodNotAllowed" }),
+                ),
+            }
+        }
+        _ => json_response(StatusCode::NOT_FOUND, &json!({ "error": "PathNotFound" })),
+    }
+}
+
+async fn handle_servu_containers_api(
+    ctrl: &dyn RuntimeConfigController,
+    method: &Method,
+    rest: &[&str],
+    body: &[u8],
+) -> Response<Bytes> {
+    match rest {
+        [] if *method == Method::GET => match ctrl.list_containers().await {
+            Ok(v) => json_response(StatusCode::OK, &v),
+            Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        },
+        ["generate"] if *method == Method::POST => {
+            let req = if body.is_empty() {
+                ContainerSyncPayload::default()
+            } else {
+                match serde_json::from_slice::<ContainerSyncPayload>(body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid request JSON: {e}") }),
+                        );
+                    }
+                }
+            };
+            match ctrl.generate_containers(req).await {
+                Ok(v) => json_response(StatusCode::OK, &v),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        ["sync"] if *method == Method::POST => {
+            let req = if body.is_empty() {
+                ContainerSyncPayload::default()
+            } else {
+                match serde_json::from_slice::<ContainerSyncPayload>(body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid request JSON: {e}") }),
+                        );
+                    }
+                }
+            };
+            match ctrl.sync_containers(req).await {
+                Ok(v) => json_response(StatusCode::OK, &v),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        [id_or_name] if *method == Method::PATCH => {
+            let Ok(patch) = serde_json::from_slice::<Value>(body) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "InvalidPatchJson" }),
+                );
+            };
+            match ctrl
+                .patch_container_override((*id_or_name).to_string(), patch)
+                .await
+            {
+                Ok(v) => json_response(StatusCode::OK, &v),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        _ => json_response(StatusCode::NOT_FOUND, &json!({ "error": "PathNotFound" })),
+    }
 }
 
 fn handle_upstream_servers_crud(

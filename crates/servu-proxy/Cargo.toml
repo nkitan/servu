@@ -50,3 +50,6 @@ socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

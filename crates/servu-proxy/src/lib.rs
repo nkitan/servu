@@ -4,6 +4,7 @@
 
 pub mod acme;
 pub mod body;
+pub mod containers;
 pub mod engine;
 pub mod fastcgi;
 pub mod router;

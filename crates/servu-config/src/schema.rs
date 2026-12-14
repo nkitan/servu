@@ -69,6 +69,28 @@ pub struct GlobalConfig {
     pub adaptive_concurrency_enabled: bool,
     pub adaptive_concurrency_min_rtt: Duration,
     pub layered_runtime_admin_enabled: bool,
+
+    // Docker / Podman container discovery & live config generation
+    #[serde(default)]
+    pub docker_socket: Option<String>,
+    #[serde(default)]
+    pub docker_exposed_by_default: bool,
+    #[serde(default)]
+    pub docker_network: Option<String>,
+    #[serde(default)]
+    pub docker_default_listen: Option<ListenConfig>,
+    #[serde(default = "default_true")]
+    pub docker_watch: bool,
+    #[serde(default = "default_docker_poll_interval")]
+    pub docker_poll_interval: Duration,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_docker_poll_interval() -> Duration {
+    Duration::from_secs(5)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +151,12 @@ impl Default for GlobalConfig {
             adaptive_concurrency_enabled: false,
             adaptive_concurrency_min_rtt: Duration::from_millis(5),
             layered_runtime_admin_enabled: true,
+            docker_socket: None,
+            docker_exposed_by_default: false,
+            docker_network: None,
+            docker_default_listen: None,
+            docker_watch: true,
+            docker_poll_interval: Duration::from_secs(5),
         }
     }
 }
@@ -769,6 +797,29 @@ pub struct UpstreamConfig {
     pub outlier_detection: OutlierDetectionConfig,
 }
 
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            zone_name: None,
+            zone_size_bytes: 0,
+            state_file: None,
+            method: LoadBalanceMethod::RoundRobin,
+            hash_balance_factor: 0,
+            servers: Vec::new(),
+            keepalive_idle_pool: 64,
+            keepalive_requests: 10_000,
+            keepalive_timeout: Duration::from_secs(60),
+            queue_max: 0,
+            queue_timeout: Duration::from_secs(10),
+            sticky: None,
+            health_check: ActiveHealthCheckConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            outlier_detection: OutlierDetectionConfig::default(),
+        }
+    }
+}
+
 /// Listener binding (`listen 0.0.0.0:443 ssl http2 reuseport proxy_protocol backlog=4096;`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListenConfig {
@@ -849,6 +900,47 @@ pub struct HttpServerConfig {
     pub access_log: Option<AccessLogTarget>,
 
     pub locations: Vec<LocationConfig>,
+}
+
+impl Default for HttpServerConfig {
+    fn default() -> Self {
+        Self {
+            listens: Vec::new(),
+            server_names: Vec::new(),
+            status_zone: None,
+            acme_client: None,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            ssl_client_certificate: None,
+            ssl_verify_client: "off".into(),
+            ssl_protocols: vec!["TLSv1.2".into(), "TLSv1.3".into()],
+            ssl_ciphers: None,
+            ssl_stapling: None,
+            ssl_stapling_file: None,
+            ssl_stapling_responder: None,
+            root: None,
+            index: vec!["index.html".into(), "index.htm".into()],
+            error_pages: HashMap::new(),
+            auto_redirect: false,
+            client_max_body_size: None,
+            access_rules: Vec::new(),
+            auth_basic_realm: None,
+            auth_basic_user_file: None,
+            auth_jwt_realm: None,
+            auth_jwt_secret: None,
+            auth_jwt_key_file: None,
+            limit_req: None,
+            limit_conn: None,
+            waf_enabled: false,
+            waf_block_mode: true,
+            add_headers: Vec::new(),
+            set_vars: Vec::new(),
+            rewrites: Vec::new(),
+            return_action: None,
+            access_log: None,
+            locations: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1152,4 +1244,23 @@ pub struct StreamServerConfig {
     pub proxy_responses: Option<u32>,
     pub access_rules: Vec<AccessRule>,
     pub limit_conn: Option<LimitConnBinding>,
+}
+
+impl Default for StreamServerConfig {
+    fn default() -> Self {
+        Self {
+            listens: Vec::new(),
+            status_zone: None,
+            proxy_pass: String::new(),
+            sni_map: HashMap::new(),
+            ssl_preread: false,
+            proxy_connect_timeout: Duration::from_secs(5),
+            proxy_timeout: Duration::from_secs(600),
+            proxy_buffer_size: 16 * 1024,
+            proxy_protocol_outbound: OutboundProxyProtocol::Off,
+            proxy_responses: None,
+            access_rules: Vec::new(),
+            limit_conn: None,
+        }
+    }
 }
