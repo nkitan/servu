@@ -70,19 +70,22 @@ impl KeyValStore {
 }
 
 /// Fast lock-free 128-bit request ID & W3C `traceparent` generator using thread-local
-/// `splitmix64` state (zero cross-core atomic contention).
+/// `splitmix64` state seeded from OS entropy (zero cross-core atomic contention).
 pub fn generate_trace_ids(
     incoming_request_id: Option<&str>,
     incoming_traceparent: Option<&str>,
 ) -> (String, String) {
     use std::cell::Cell;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static THREAD_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    static THREAD_SEED: OnceLock<AtomicU64> = OnceLock::new();
 
     thread_local! {
         static LOCAL_SEQ: Cell<u64> = Cell::new(
-            THREAD_SEED.fetch_add(0x517c_c1b7_2722_0a95, Ordering::Relaxed)
+            THREAD_SEED
+                .get_or_init(|| AtomicU64::new(rand::random::<u64>()))
+                .fetch_add(0x517c_c1b7_2722_0a95, Ordering::Relaxed)
         );
     }
 
@@ -98,9 +101,15 @@ pub fn generate_trace_ids(
         c.set(v);
         v
     });
-    let hi = splitmix64(seq);
+    let mut hi = splitmix64(seq);
     let lo = splitmix64(seq.wrapping_add(0x517c_c1b7_2722_0a95));
-    let span = splitmix64(seq.wrapping_add(0xa24b_aed4_963e_e407));
+    if hi == 0 && lo == 0 {
+        hi = 1;
+    }
+    let mut span = splitmix64(seq.wrapping_add(0xa24b_aed4_963e_e407));
+    if span == 0 {
+        span = 1;
+    }
 
     let mut trace_bytes = [0_u8; 16];
     trace_bytes[..8].copy_from_slice(&hi.to_be_bytes());
@@ -111,23 +120,64 @@ pub fn generate_trace_ids(
     let span_hex = hex_encode(&span_bytes);
 
     let req_id = match incoming_request_id {
-        Some(existing) if !existing.is_empty() => existing.to_owned(),
+        Some(existing) if is_valid_request_id(existing) => existing.to_owned(),
         _ => trace_hex.clone(),
     };
 
-    let traceparent = match incoming_traceparent {
-        Some(tp) if tp.split('-').count() == 4 => {
-            let mut parts = tp.split('-');
-            let p0 = parts.next().unwrap_or("00");
-            let p1 = parts.next().unwrap_or(&trace_hex);
-            let _ = parts.next();
-            let p3 = parts.next().unwrap_or("01");
-            format!("{p0}-{p1}-{span_hex}-{p3}")
-        }
-        _ => format!("00-{trace_hex}-{span_hex}-01"),
+    let traceparent = match incoming_traceparent.and_then(parse_valid_traceparent) {
+        Some((ver, trace_id, flags)) => format!("{ver}-{trace_id}-{span_hex}-{flags}"),
+        None => format!("00-{trace_hex}-{span_hex}-01"),
     };
 
     (req_id, traceparent)
+}
+
+#[inline]
+fn is_valid_request_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[inline]
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_valid_traceparent(tp: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = tp.split('-');
+    let ver = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if ver.len() != 2 || !is_lower_hex(ver) || ver == "ff" {
+        return None;
+    }
+    if trace_id.len() != 32 || !is_lower_hex(trace_id) || !trace_id.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    if parent_id.len() != 16 || !is_lower_hex(parent_id) || !parent_id.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    if flags.len() != 2 || !is_lower_hex(flags) {
+        return None;
+    }
+    Some((ver, trace_id, flags))
+}
+
+/// Strip an optional `:port` suffix from an HTTP `Host` header value while preserving IPv6 literals.
+#[inline]
+pub fn strip_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            return &trimmed[..=close + 1];
+        }
+        return trimmed;
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
 }
 
 #[inline]
@@ -155,11 +205,17 @@ impl RequestContext {
             "server_addr" => self.local_addr.ip().to_string(),
             "server_port" => self.local_addr.port().to_string(),
             "server_name" => self.server_name.clone(),
-            "host" | "http_host" => self
+            "host" => self
                 .headers
                 .get(http::header::HOST)
                 .and_then(|v| v.to_str().ok())
-                .map(|h| h.split(':').next().unwrap_or(h).to_owned())
+                .map(|h| strip_host_port(h).to_ascii_lowercase())
+                .unwrap_or_else(|| self.server_name.to_ascii_lowercase()),
+            "http_host" => self
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
                 .unwrap_or_else(|| self.server_name.clone()),
             "scheme" => self.scheme.to_owned(),
             "https" => if self.scheme == "https" { "on" } else { "" }.to_owned(),
@@ -206,12 +262,21 @@ impl RequestContext {
             _ => {
                 if let Some(hdr) = name.strip_prefix("http_") {
                     let header_name = hdr.replace('_', "-");
-                    return self
-                        .headers
-                        .get(header_name.as_str())
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
+                    let sep = if header_name.eq_ignore_ascii_case("cookie") {
+                        "; "
+                    } else {
+                        ", "
+                    };
+                    let mut out = String::new();
+                    for val in self.headers.get_all(header_name.as_str()) {
+                        if let Ok(s) = val.to_str() {
+                            if !out.is_empty() {
+                                out.push_str(sep);
+                            }
+                            out.push_str(s);
+                        }
+                    }
+                    return out;
                 }
                 if let Some(arg_key) = name.strip_prefix("arg_") {
                     if let Some(query) = self.uri.query() {
@@ -227,10 +292,11 @@ impl RequestContext {
                     return String::new();
                 }
                 if let Some(cookie_name) = name.strip_prefix("cookie_") {
-                    if let Some(cookie_hdr) = self
+                    for cookie_hdr in self
                         .headers
-                        .get(http::header::COOKIE)
-                        .and_then(|v| v.to_str().ok())
+                        .get_all(http::header::COOKIE)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
                     {
                         for part in cookie_hdr.split(';') {
                             let mut kv = part.trim().splitn(2, '=');

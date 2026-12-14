@@ -245,7 +245,7 @@ fn generate_self_signed_certified_key(subject_alt_names: &[String]) -> Result<Ce
 
 /// Build `rustls::ServerConfig` for TCP HTTPS listeners (ALPN `h2`, `http/1.1`).
 pub fn build_tcp_tls_config(
-    resolver: Arc<SniCertResolver>,
+    resolver: Arc<dyn ResolvesServerCert>,
     enable_http2: bool,
 ) -> Arc<ServerConfig> {
     let provider = Arc::new(pure_rust_crypto_provider());
@@ -266,7 +266,7 @@ pub fn build_tcp_tls_config(
 /// Build `rustls::ServerConfig` for QUIC / HTTP/3 UDP listeners (TLS 1.3 + ALPN `h3`).
 /// Uses the QUIC-capable cipher suite provider required by `quinn-proto`.
 #[allow(deprecated)]
-pub fn build_quic_tls_config(resolver: Arc<SniCertResolver>) -> Result<ServerConfig> {
+pub fn build_quic_tls_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -276,6 +276,31 @@ pub fn build_quic_tls_config(resolver: Arc<SniCertResolver>) -> Result<ServerCon
     cfg.max_early_data_size = u32::MAX;
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     Ok(cfg)
+}
+
+/// Dynamic `ResolvesServerCert` delegator backed by `ArcSwap<SniCertResolver>` so `SIGHUP`
+/// hot-reloads TLS certificates and OCSP staples on unchanged TCP and QUIC listeners.
+#[derive(Debug)]
+pub struct DynamicSniResolver {
+    inner: Arc<arc_swap::ArcSwap<SniCertResolver>>,
+}
+
+impl DynamicSniResolver {
+    pub fn new(initial: Arc<SniCertResolver>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(arc_swap::ArcSwap::from(initial)),
+        })
+    }
+
+    pub fn swap(&self, next: Arc<SniCertResolver>) {
+        self.inner.store(next);
+    }
+}
+
+impl ResolvesServerCert for DynamicSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.inner.load().resolve(client_hello)
+    }
 }
 
 /// Build an outbound `rustls::ClientConfig` for HTTPS upstream backends (`proxy_pass https://...`).
@@ -297,7 +322,7 @@ pub fn build_upstream_tls_client_config(verify_certs: bool) -> Arc<ClientConfig>
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifyUpstreamCert))
             .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Arc::new(cfg)
     }
 }

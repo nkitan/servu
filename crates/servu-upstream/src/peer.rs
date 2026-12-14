@@ -53,6 +53,7 @@ pub struct UpstreamPeer {
 
     // Passive health & slow-start tracking
     pub passive_fails: AtomicU32,
+    pub passive_first_fail_ms: AtomicU64,
     pub passive_unhealthy_until_ms: AtomicU64,
     pub fails_total: AtomicU64,
     pub unavail_total: AtomicU64,
@@ -108,10 +109,11 @@ impl UpstreamPeer {
             last_header_time_us: AtomicU64::new(0),
             last_response_time_us: AtomicU64::new(0),
             passive_fails: AtomicU32::new(0),
+            passive_first_fail_ms: AtomicU64::new(0),
             passive_unhealthy_until_ms: AtomicU64::new(0),
             fails_total: AtomicU64::new(0),
             unavail_total: AtomicU64::new(0),
-            recovered_at_ms: AtomicU64::new(now),
+            recovered_at_ms: AtomicU64::new(0),
             downstart_ms: AtomicU64::new(if cfg.down { now } else { 0 }),
             downtime_accum_ms: AtomicU64::new(0),
             active_healthy: AtomicBool::new(!mandatory_active_hc),
@@ -263,6 +265,9 @@ impl UpstreamPeer {
             return base;
         }
         let rec = self.recovered_at_ms.load(Ordering::Relaxed);
+        if rec == 0 {
+            return base;
+        }
         let elapsed = now_ms.saturating_sub(rec);
         if elapsed >= slow_ms {
             base

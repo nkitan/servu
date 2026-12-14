@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 servu-core.workspace = true
 servu-config.workspace = true
+servu-security.workspace = true
 servu-upstream.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -50,8 +50,29 @@ struct AddServerPayload {
 }
 
 impl AddServerPayload {
-    fn into_config(self) -> UpstreamServerConfig {
-        let mut cfg = UpstreamServerConfig::new(self.server);
+    fn try_into_config(self) -> std::result::Result<UpstreamServerConfig, String> {
+        let trimmed = self.server.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 255
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("invalid upstream server address".into());
+        }
+        // Require host:port (or [ipv6]:port)
+        let has_port = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.split_once("]:")
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        } else {
+            trimmed
+                .rsplit_once(':')
+                .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+        };
+        if !has_port {
+            return Err("server must be in host:port format".into());
+        }
+        let mut cfg = UpstreamServerConfig::new(trimmed);
         if let Some(w) = self.weight {
             cfg.weight = w.max(1);
         }
@@ -61,15 +82,12 @@ impl AddServerPayload {
         if let Some(mf) = self.max_fails {
             cfg.max_fails = mf;
         }
-        if let Some(ref ft) = self.fail_timeout
-            && let Ok(d) = parse_duration(ft)
-        {
-            cfg.fail_timeout = d;
+        if let Some(ref ft) = self.fail_timeout {
+            cfg.fail_timeout =
+                parse_duration(ft).map_err(|e| format!("invalid fail_timeout: {e}"))?;
         }
-        if let Some(ref ss) = self.slow_start
-            && let Ok(d) = parse_duration(ss)
-        {
-            cfg.slow_start = d;
+        if let Some(ref ss) = self.slow_start {
+            cfg.slow_start = parse_duration(ss).map_err(|e| format!("invalid slow_start: {e}"))?;
         }
         if let Some(b) = self.backup {
             cfg.backup = b;
@@ -80,8 +98,15 @@ impl AddServerPayload {
         if let Some(dr) = self.drain {
             cfg.drain = dr;
         }
+        if let Some(ref route) = self.route
+            && route
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b';' || b.is_ascii_control())
+        {
+            return Err("invalid route token".into());
+        }
         cfg.route = self.route;
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -430,7 +455,13 @@ pub fn handle_nginx_plus_api(
         return handle_keyvals_crud(&ctx.keyvals, method, rest.get(2).copied(), body);
     }
 
-    // Read-only fallback into unified telemetry tree
+    // Read-only fallback into unified telemetry tree (GET only)
+    if *method != Method::GET {
+        return json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({ "error": { "status": 405, "text": "MethodNotAllowed" } }),
+        );
+    }
     let tree = build_angie_status_tree(ctx);
     let mut cursor = &tree;
     for &seg in rest {
@@ -489,7 +520,19 @@ fn handle_upstream_servers_crud(
                     &json!({ "error": "InvalidJsonBody" }),
                 );
             };
-            let created = cluster.add_dynamic_peer(payload.into_config());
+            if cluster.peers_snapshot_list().len() >= 1024 {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "MaxUpstreamPeersExceeded" }),
+                );
+            }
+            let cfg = match payload.try_into_config() {
+                Ok(c) => c,
+                Err(msg) => {
+                    return json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg }));
+                }
+            };
+            let created = cluster.add_dynamic_peer(cfg);
             json_response(
                 StatusCode::CREATED,
                 &serde_json::to_value(created).unwrap_or(Value::Null),
@@ -568,6 +611,12 @@ fn handle_keyvals_crud(
     body: &[u8],
 ) -> Response<Bytes> {
     if zone_seg.is_none() {
+        if *method != Method::GET {
+            return json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "UnsupportedMethod" }),
+            );
+        }
         let mut all = serde_json::Map::new();
         for z in store.zones.iter() {
             let mut m = serde_json::Map::new();
@@ -601,7 +650,21 @@ fn handle_keyvals_crud(
                     &json!({ "error": "InvalidKeyValJson" }),
                 );
             };
+            if store.zones.len() >= 128 && !store.zones.contains_key(zone) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "MaxKeyValZonesExceeded" }),
+                );
+            }
             store.ensure_zone(zone);
+            if let Some(z) = store.zones.get(zone)
+                && z.len().saturating_add(pairs.len()) > 65_536
+            {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "MaxKeyValEntriesExceeded" }),
+                );
+            }
             for (k, val_opt) in pairs {
                 match val_opt {
                     Some(v) => store.set(zone, k, v),
@@ -765,7 +828,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     }
 
     for entry in ctx.telemetry.cache_zones.iter() {
-        let z = entry.key();
+        let z = prom_escape(entry.key());
         let st = entry.value();
         out.push_str(&format!(
             "servu_cache_hits_total{{zone=\"{z}\"}} {}\n",
@@ -782,7 +845,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     }
 
     for entry in ctx.telemetry.limit_req_zones.iter() {
-        let z = entry.key();
+        let z = prom_escape(entry.key());
         let st = entry.value();
         out.push_str(&format!(
             "servu_limit_req_passed_total{{zone=\"{z}\"}} {}\n",
@@ -795,7 +858,7 @@ pub fn handle_prometheus_metrics(ctx: &ApiContext) -> Response<Bytes> {
     }
 
     for entry in ctx.telemetry.stream_server_zones.iter() {
-        let z = entry.key();
+        let z = prom_escape(entry.key());
         let snap = entry.value().snapshot();
         out.push_str(&format!(
             "servu_stream_server_zone_connections_total{{zone=\"{z}\"}} {}\n",
@@ -836,7 +899,12 @@ pub fn handle_stub_status(ctx: &ApiContext) -> Response<Bytes> {
 
 /// HAProxy-style `/stats` HTML & JSON live dashboard (`haproxy_stats;`).
 pub fn handle_haproxy_stats(ctx: &ApiContext, query: Option<&str>) -> Response<Bytes> {
-    if query.is_some_and(|q| q.contains("json") || q.contains("format=json")) {
+    let want_json = query.is_some_and(|q| {
+        q.split('&').any(|part| {
+            part.eq_ignore_ascii_case("json") || part.eq_ignore_ascii_case("format=json")
+        })
+    });
+    if want_json {
         return json_response(StatusCode::OK, &build_angie_status_tree(ctx));
     }
 

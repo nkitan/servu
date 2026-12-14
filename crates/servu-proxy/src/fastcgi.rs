@@ -86,8 +86,8 @@ pub async fn execute_fastcgi(
     let req_id: u16 = 1;
     let mut out = Vec::with_capacity(2048 + stdin_body.len());
 
-    // 1. FCGI_BEGIN_REQUEST (role = FCGI_RESPONDER, flags = keep_conn)
-    let flags = u8::from(loc.fastcgi_keep_conn);
+    // 1. FCGI_BEGIN_REQUEST (role = FCGI_RESPONDER, flags = 0 since socket is not pooled)
+    let flags = 0_u8;
     let begin_body = [
         (FCGI_RESPONDER >> 8) as u8,
         (FCGI_RESPONDER & 0xff) as u8,
@@ -152,12 +152,22 @@ pub async fn execute_fastcgi(
     ];
 
     for (hn, hv) in &ctx.headers {
+        // Mitigate httpoxy (RFC 3875): never forward client `Proxy` header as `HTTP_PROXY`
+        if hn.as_str().eq_ignore_ascii_case("proxy") {
+            continue;
+        }
         if let Ok(val) = hv.to_str() {
             let cgi_key = format!(
                 "HTTP_{}",
                 hn.as_str().to_ascii_uppercase().replace('-', "_")
             );
-            standard.push((cgi_key, val.to_owned()));
+            if let Some(existing) = standard.iter_mut().find(|(k, _)| k == &cgi_key) {
+                let sep = if cgi_key == "HTTP_COOKIE" { "; " } else { ", " };
+                existing.1.push_str(sep);
+                existing.1.push_str(val);
+            } else {
+                standard.push((cgi_key, val.to_owned()));
+            }
         }
     }
 
@@ -198,7 +208,7 @@ pub async fn execute_fastcgi(
             .await
             .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?;
         if read_res.is_err() {
-            break;
+            return Err(StatusCode::BAD_GATEWAY);
         }
         let rec_type = hdr[1];
         let content_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
@@ -241,15 +251,20 @@ pub async fn execute_fastcgi(
 }
 
 fn parse_cgi_response(raw: Vec<u8>) -> std::result::Result<Response<Bytes>, StatusCode> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| (pos, 4))
-        .or_else(|| {
-            raw.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|pos| (pos, 2))
-        });
+    let crlf_pos = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf_pos = raw.windows(2).position(|w| w == b"\n\n");
+    let split = match (crlf_pos, lf_pos) {
+        (Some(c), Some(l)) => {
+            if c <= l {
+                Some((c, 4))
+            } else {
+                Some((l, 2))
+            }
+        }
+        (Some(c), None) => Some((c, 4)),
+        (None, Some(l)) => Some((l, 2)),
+        (None, None) => None,
+    };
 
     let Some((hdr_end, sep_len)) = split else {
         return Ok(Response::builder()

@@ -117,10 +117,31 @@ fn parse_cli() -> std::result::Result<Cli, String> {
 fn read_pid(cfg_pid: &Path) -> Result<Pid, String> {
     let raw = fs::read_to_string(cfg_pid)
         .map_err(|e| format!("open() \"{}\" failed ({e})", cfg_pid.display()))?;
-    raw.trim()
+    let val = raw
+        .trim()
         .parse::<i32>()
-        .map(Pid::from_raw)
-        .map_err(|_| format!("invalid PID number in \"{}\"", cfg_pid.display()))
+        .map_err(|_| format!("invalid PID number in \"{}\"", cfg_pid.display()))?;
+    if val <= 0 {
+        return Err(format!(
+            "refusing to signal non-positive PID {val} in \"{}\"",
+            cfg_pid.display()
+        ));
+    }
+    Ok(Pid::from_raw(val))
+}
+
+fn write_pid_file_atomic(pid_file: &Path) -> std::io::Result<()> {
+    if let Some(parent) = pid_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let tmp = pid_file.with_extension(format!("pid.tmp.{pid}"));
+    fs::write(&tmp, format!("{pid}\n"))?;
+    if let Err(e) = fs::rename(&tmp, pid_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -274,10 +295,7 @@ async fn run_master_supervisor(conf: &Path, cli: &Cli, cfg: ServuConfig) -> anyh
     let exe = std::env::current_exe()?;
     let worker_count = cfg.global.worker_processes.resolve().min(64);
 
-    if let Some(parent) = cfg.global.pid_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = fs::write(&cfg.global.pid_file, format!("{}\n", std::process::id())) {
+    if let Err(e) = write_pid_file_atomic(&cfg.global.pid_file) {
         warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "master cannot write pid file");
     }
 
@@ -295,9 +313,24 @@ async fn run_master_supervisor(conf: &Path, cli: &Cli, cfg: ServuConfig) -> anyh
         Ok(cmd.spawn()?)
     };
 
-    let mut children: Vec<(usize, Child)> = Vec::with_capacity(worker_count);
+    struct WorkerSlot {
+        id: usize,
+        child: Child,
+        consecutive_crashes: u32,
+        next_respawn_at: tokio::time::Instant,
+        exited: bool,
+    }
+
+    let mut children: Vec<WorkerSlot> = Vec::with_capacity(worker_count);
+    let now = tokio::time::Instant::now();
     for id in 0..worker_count {
-        children.push((id, spawn_one(id)?));
+        children.push(WorkerSlot {
+            id,
+            child: spawn_one(id)?,
+            consecutive_crashes: 0,
+            next_respawn_at: now,
+            exited: false,
+        });
     }
     info!(
         master_pid = std::process::id(),
@@ -312,21 +345,44 @@ async fn run_master_supervisor(conf: &Path, cli: &Cli, cfg: ServuConfig) -> anyh
     let mut quit = signal(SignalKind::quit())?;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
 
-    let forward_signal = |kids: &[(usize, Child)], sig: Signal| {
-        for (_, child) in kids {
-            let _ = kill(Pid::from_raw(child.id() as i32), sig);
+    let forward_signal = |kids: &[WorkerSlot], sig: Signal| {
+        for slot in kids {
+            if !slot.exited {
+                let _ = kill(Pid::from_raw(slot.child.id() as i32), sig);
+            }
         }
     };
 
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                // Respawn any worker process that exited unexpectedly
-                for (id, child) in &mut children {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        warn!(worker_id = *id, ?status, "worker process exited; respawning");
-                        if let Ok(replacement) = spawn_one(*id) {
-                            *child = replacement;
+                // Respawn any worker process that exited unexpectedly with exponential backoff
+                let now = tokio::time::Instant::now();
+                for slot in &mut children {
+                    if !slot.exited
+                        && let Ok(Some(status)) = slot.child.try_wait()
+                    {
+                        slot.exited = true;
+                        slot.consecutive_crashes = slot.consecutive_crashes.saturating_add(1);
+                        let backoff_ms = (250_u64 << slot.consecutive_crashes.min(5)).min(10_000);
+                        slot.next_respawn_at = now + Duration::from_millis(backoff_ms);
+                        warn!(
+                            worker_id = slot.id,
+                            ?status,
+                            backoff_ms,
+                            "worker process exited; scheduling respawn"
+                        );
+                    }
+                    if slot.exited && now >= slot.next_respawn_at {
+                        match spawn_one(slot.id) {
+                            Ok(replacement) => {
+                                slot.child = replacement;
+                                slot.exited = false;
+                            }
+                            Err(e) => {
+                                error!(worker_id = slot.id, error = %e, "failed to respawn worker");
+                                slot.next_respawn_at = now + Duration::from_secs(2);
+                            }
                         }
                     }
                 }
@@ -360,8 +416,41 @@ async fn run_master_supervisor(conf: &Path, cli: &Cli, cfg: ServuConfig) -> anyh
         }
     }
 
-    for (_, mut child) in children {
-        let _ = child.wait();
+    // Wait for workers up to `worker_shutdown_timeout`, then escalate to SIGKILL.
+    let drain_deadline = tokio::time::Instant::now()
+        + cfg
+            .global
+            .worker_shutdown_timeout
+            .max(Duration::from_secs(1));
+    loop {
+        let mut remaining = 0;
+        for slot in &mut children {
+            if !slot.exited {
+                if let Ok(Some(_)) = slot.child.try_wait() {
+                    slot.exited = true;
+                } else {
+                    remaining += 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= drain_deadline {
+            warn!(
+                remaining,
+                "worker shutdown timeout reached; sending SIGKILL"
+            );
+            for slot in &mut children {
+                if !slot.exited {
+                    let _ = slot.child.kill();
+                    let _ = slot.child.wait();
+                    slot.exited = true;
+                }
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = fs::remove_file(&cfg.global.pid_file);
     Ok(())
@@ -430,13 +519,8 @@ async fn run_worker(
     let telemetry = TelemetryRegistry::new();
     let keyvals = KeyValStore::new();
 
-    if !is_worker_child {
-        if let Some(parent) = cfg.global.pid_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(e) = fs::write(&cfg.global.pid_file, format!("{}\n", std::process::id())) {
-            warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "cannot write pid file");
-        }
+    if !is_worker_child && let Err(e) = write_pid_file_atomic(&cfg.global.pid_file) {
+        warn!(pid_file = %cfg.global.pid_file.display(), error = %e, "cannot write pid file");
     }
 
     let state = build_state(Arc::clone(&cfg), &telemetry, &keyvals, None)?;
@@ -447,11 +531,12 @@ async fn run_worker(
     start_background_tasks(&state, bg_stop_rx);
 
     let (mut http_listeners, addrs) = spawn_http_listeners(Arc::clone(&swap), shutdown_rx.clone())?;
-    let stream_addrs = servu_stream::spawn_stream_listeners(
+    let mut stream_listeners = servu_stream::StreamListenerManager::new();
+    let stream_addrs = stream_listeners.sync(
         &cfg.stream.servers,
         Arc::clone(&state.upstreams),
+        Some(Arc::clone(&state.security)),
         Arc::clone(&telemetry),
-        shutdown_rx.clone(),
     )?;
     info!(
         http = ?addrs,
@@ -486,6 +571,10 @@ async fn run_worker(
                                 start_background_tasks(&new_state, rx);
                                 bg_stop_tx = tx;
 
+                                let stream_upstreams = Arc::clone(&new_state.upstreams);
+                                let stream_security = Arc::clone(&new_state.security);
+                                let stream_servers = new_state.config.stream.servers.clone();
+
                                 swap.store(new_state);
                                 match http_listeners.sync(&swap, &shutdown_rx) {
                                     Ok(active_addrs) => {
@@ -494,6 +583,14 @@ async fn run_worker(
                                     Err(e) => {
                                         error!("listener rebind error during reload: {e}");
                                     }
+                                }
+                                if let Err(e) = stream_listeners.sync(
+                                    &stream_servers,
+                                    stream_upstreams,
+                                    Some(stream_security),
+                                    Arc::clone(&telemetry),
+                                ) {
+                                    error!("stream listener rebind error during reload: {e}");
                                 }
                                 let g = &telemetry.global;
                                 g.reload_generation.fetch_add(1, Ordering::Relaxed);
@@ -519,14 +616,22 @@ async fn run_worker(
                 info!("SIGQUIT: graceful shutdown");
                 let _ = bg_stop_tx.send(true);
                 http_listeners.shutdown_all();
+                stream_listeners.shutdown_all();
                 let _ = shutdown_tx.send(true);
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let drain_timeout = swap.load().config.global.worker_shutdown_timeout;
+                let deadline = tokio::time::Instant::now() + drain_timeout;
+                while telemetry.global.connections_active.load(Ordering::Relaxed) > 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 break;
             }
             _ = term.recv() => {
                 info!("SIGTERM: fast shutdown");
                 let _ = bg_stop_tx.send(true);
                 http_listeners.shutdown_all();
+                stream_listeners.shutdown_all();
                 let _ = shutdown_tx.send(true);
                 break;
             }
@@ -534,6 +639,7 @@ async fn run_worker(
                 info!("SIGINT: fast shutdown");
                 let _ = bg_stop_tx.send(true);
                 http_listeners.shutdown_all();
+                stream_listeners.shutdown_all();
                 let _ = shutdown_tx.send(true);
                 break;
             }

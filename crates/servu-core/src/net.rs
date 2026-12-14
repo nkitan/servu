@@ -50,7 +50,7 @@ impl AccessTarget {
             Self::All => true,
             Self::Unix => false,
             Self::Ip(expected) => normalize_ip(addr) == normalize_ip(*expected),
-            Self::Net(net) => net.contains(&normalize_ip(addr)),
+            Self::Net(net) => net.contains(&addr) || net.contains(&normalize_ip(addr)),
         }
     }
 }
@@ -137,6 +137,11 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
         let num: f64 = s[num_start..idx].parse().map_err(|_| {
             ServuError::ConfigValidation(format!("invalid number in duration '{raw}'"))
         })?;
+        if !num.is_finite() || num < 0.0 {
+            return Err(ServuError::ConfigValidation(format!(
+                "invalid number in duration '{raw}'"
+            )));
+        }
 
         let unit_start = idx;
         while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
@@ -159,7 +164,15 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
                 )));
             }
         };
-        total_ms += (num * mult_ms).round() as u128;
+        let term_ms = (num * mult_ms).round();
+        if !term_ms.is_finite() || term_ms < 0.0 || term_ms > u64::MAX as f64 {
+            return Err(ServuError::ConfigValidation(format!(
+                "duration too large in '{raw}'"
+            )));
+        }
+        total_ms = total_ms.checked_add(term_ms as u128).ok_or_else(|| {
+            ServuError::ConfigValidation(format!("duration too large in '{raw}'"))
+        })?;
     }
 
     let millis = u64::try_from(total_ms)
@@ -174,7 +187,7 @@ pub fn parse_rate_per_sec(raw: &str) -> Result<f64> {
         let val: f64 = num
             .parse()
             .map_err(|_| ServuError::ConfigValidation(format!("invalid rate '{raw}'")))?;
-        if val <= 0.0 {
+        if !val.is_finite() || val <= 0.0 {
             return Err(ServuError::ConfigValidation(format!(
                 "rate must be positive in '{raw}'"
             )));
@@ -184,7 +197,7 @@ pub fn parse_rate_per_sec(raw: &str) -> Result<f64> {
         let val: f64 = num
             .parse()
             .map_err(|_| ServuError::ConfigValidation(format!("invalid rate '{raw}'")))?;
-        if val <= 0.0 {
+        if !val.is_finite() || val <= 0.0 {
             return Err(ServuError::ConfigValidation(format!(
                 "rate must be positive in '{raw}'"
             )));

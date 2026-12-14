@@ -80,8 +80,19 @@ fn carry_over_cluster_stats(old: &UpstreamCluster, new: &UpstreamCluster) {
     for np in &new_peers {
         if let Some(op) = old_peers.iter().find(|p| p.address == np.address) {
             np.copy_counters_from(op);
+            if new.health_check.persistent {
+                np.active_healthy.store(
+                    op.active_healthy.load(std::sync::atomic::Ordering::Relaxed),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                np.hc_last_passed.store(
+                    op.hc_last_passed.load(std::sync::atomic::Ordering::Relaxed),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
     }
+    new.carry_over_learned_sessions_from(old);
 }
 
 #[cfg(test)]

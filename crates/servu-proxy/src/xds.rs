@@ -3,7 +3,6 @@
 //! with zero dropped connections.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -125,34 +124,44 @@ async fn watch_endpoints_file(
     upstreams: Arc<UpstreamManager>,
     shutdown: &mut watch::Receiver<bool>,
 ) {
-    let mut last_mtime: Option<SystemTime> = None;
+    let mut last_sig: Option<(SystemTime, u64)> = None;
+    let mut last_raw: Option<String> = None;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        if let Ok(meta) = fs::metadata(&path)
+        if let Ok(meta) = tokio::fs::metadata(&path).await
             && let Ok(mtime) = meta.modified()
-            && last_mtime.is_none_or(|prev| mtime > prev)
         {
-            match fs::read_to_string(&path) {
-                Ok(raw) => match serde_json::from_str::<DynamicEndpointsDoc>(&raw) {
-                    Ok(doc) => {
-                        apply_endpoints_doc(doc, &upstreams);
-                        last_mtime = Some(mtime);
+            let sig = (mtime, meta.len());
+            if last_sig.is_none_or(|prev| prev != sig) {
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(raw) => {
+                        if last_raw.as_deref() != Some(raw.as_str()) {
+                            match serde_json::from_str::<DynamicEndpointsDoc>(&raw) {
+                                Ok(doc) => {
+                                    apply_endpoints_doc(doc, &upstreams);
+                                    last_raw = Some(raw);
+                                    last_sig = Some(sig);
+                                }
+                                Err(e) => {
+                                    warn!(path = %path.display(), error = %e, "invalid dynamic_endpoints_file JSON");
+                                }
+                            }
+                        } else {
+                            last_sig = Some(sig);
+                        }
                     }
                     Err(e) => {
-                        warn!(path = %path.display(), error = %e, "invalid dynamic_endpoints_file JSON");
+                        warn!(path = %path.display(), error = %e, "failed reading dynamic_endpoints_file");
                     }
-                },
-                Err(e) => {
-                    warn!(path = %path.display(), error = %e, "failed reading dynamic_endpoints_file");
                 }
             }
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -165,7 +174,7 @@ async fn poll_xds_http(
     upstreams: Arc<UpstreamManager>,
     shutdown: &mut watch::Receiver<bool>,
 ) {
-    let Ok(raw) = fs::read_to_string(&boot_path) else {
+    let Ok(raw) = tokio::fs::read_to_string(&boot_path).await else {
         warn!(path = %boot_path.display(), "cannot read xds_bootstrap_file");
         return;
     };
@@ -184,23 +193,57 @@ async fn poll_xds_http(
         if *shutdown.borrow() {
             break;
         }
-        if let Ok(uri) = boot.eds_url.parse::<Uri>()
-            && let Ok(req) = Request::builder()
-                .method(Method::GET)
-                .uri(uri)
-                .body(Full::new(Bytes::new()))
-            && let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_secs(5), client.request(req)).await
-            && resp.status().is_success()
-            && let Ok(col) = resp.into_body().collect().await
-            && let Ok(doc) = serde_json::from_slice::<DynamicEndpointsDoc>(&col.to_bytes())
-        {
-            apply_endpoints_doc(doc, &upstreams);
+        match boot.eds_url.parse::<Uri>() {
+            Ok(uri) => {
+                if let Ok(req) = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Full::new(Bytes::new()))
+                {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    match tokio::time::timeout_at(deadline, client.request(req)).await {
+                        Ok(Ok(resp)) if resp.status().is_success() => {
+                            let limited =
+                                http_body_util::Limited::new(resp.into_body(), 8 * 1024 * 1024);
+                            match tokio::time::timeout_at(deadline, limited.collect()).await {
+                                Ok(Ok(col)) => {
+                                    match serde_json::from_slice::<DynamicEndpointsDoc>(
+                                        &col.to_bytes(),
+                                    ) {
+                                        Ok(doc) => apply_endpoints_doc(doc, &upstreams),
+                                        Err(e) => {
+                                            warn!(url = %boot.eds_url, error = %e, "xDS EDS JSON parse error")
+                                        }
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    warn!(url = %boot.eds_url, error = %e, "xDS EDS body read error");
+                                }
+                                Err(_) => {
+                                    warn!(url = %boot.eds_url, "xDS EDS body read timed out");
+                                }
+                            }
+                        }
+                        Ok(Ok(resp)) => {
+                            warn!(url = %boot.eds_url, status = %resp.status(), "xDS EDS poll non-2xx status");
+                        }
+                        Ok(Err(e)) => {
+                            warn!(url = %boot.eds_url, error = %e, "xDS EDS HTTP request failed");
+                        }
+                        Err(_) => {
+                            warn!(url = %boot.eds_url, "xDS EDS HTTP request timed out");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(url = %boot.eds_url, error = %e, "invalid xDS EDS URL");
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }

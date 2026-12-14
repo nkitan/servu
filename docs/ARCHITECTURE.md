@@ -31,12 +31,20 @@ flowchart LR
 
 - The runtime state (`ProxyRuntimeState`) sits in an `ArcSwap`. Requests load it without locking, and reload swaps it atomically.
 - Routing tables (exact map, sorted prefixes, regexes) and `rewrite`/`map` regexes are compiled once per config load.
-- Counters are `AtomicU64` wrapped in `CachePadded` to avoid false sharing.
-- Load balancing picks a peer without allocating beyond a candidate vector. The consistent-hash ring is precomputed.
+- Hot telemetry counters use 64-stripe `ShardedCounter` and flat `[AtomicU64; 500]` status arrays (`CachePadded`) to avoid false sharing.
+- Load balancing picks a peer with atomic circuit-breaker and `max_conns` slot reservation. The consistent-hash ring is precomputed.
+- Cache disk persistence uses a framed binary format (`SVC1` header + raw body bytes) with atomic temp-file renames off the async worker threads.
 - `unsafe` code is denied workspace-wide.
 
 ## Reload semantics
 
 `SIGHUP` re-parses and validates the config. If that fails, the old config keeps running. If it
-succeeds, routing, upstreams, caches and limits are swapped atomically. **Changing `listen`
-sockets needs a restart.** Upstream counters reset on reload.
+succeeds:
+- Routing, upstreams, caches, rate/conn limits, and security policies swap atomically.
+- HTTP (`TCP` and `QUIC/HTTP3`) and L4 `stream` listeners reconcile live — newly added `listen`
+  sockets are bound, removed sockets are stopped, and unchanged sockets stay open without dropping
+  active connections.
+- TLS certificates and OCSP staples hot-swap on unchanged listeners via `DynamicSniResolver`.
+- Accumulated upstream peer telemetry counters, persistent active health state (`health_check persistent`),
+  and non-expired `sticky learn` sessions are preserved across reloads.
+- `SIGQUIT` drains active connections up to `worker_shutdown_timeout` before exiting.

@@ -62,8 +62,8 @@ RUN set -eux; \
         /var/lib/servu \
         /run/servu; \
     chown -R servu:servu \
-        /etc/servu \
-        /usr/share/servu \
+        /etc/servu/certs \
+        /etc/servu/state \
         /var/log/servu \
         /var/cache/servu \
         /var/lib/servu \
@@ -72,11 +72,11 @@ RUN set -eux; \
 COPY --from=builder /build/target/release/servu /usr/sbin/servu
 RUN ln -s /usr/sbin/servu /usr/sbin/nginx
 
-COPY --chown=servu:servu etc/servu/ /etc/servu/
-COPY --chown=servu:servu usr/share/servu/html/ /usr/share/servu/html/
-COPY --chown=servu:servu docker/servu-docker.conf /etc/servu/servu-docker.conf
-COPY --chown=servu:servu docker/sites-available/standalone.conf /etc/servu/sites-available/standalone.conf
-COPY --chown=servu:servu docker/sites-available/compose-example.conf /etc/servu/sites-available/compose-example.conf
+COPY etc/servu/ /etc/servu/
+COPY usr/share/servu/html/ /usr/share/servu/html/
+COPY docker/servu-docker.conf /etc/servu/servu-docker.conf
+COPY docker/sites-available/standalone.conf /etc/servu/sites-available/standalone.conf
+COPY docker/sites-available/compose-example.conf /etc/servu/sites-available/compose-example.conf
 RUN ln -sfn ../sites-available/standalone.conf /etc/servu/sites-enabled/default
 
 # Validate default configuration at image build time

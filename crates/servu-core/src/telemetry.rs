@@ -284,7 +284,7 @@ impl StreamZoneStats {
                 s2xx: s2,
                 s4xx: s4,
                 s5xx: s5,
-                total: s2 + s4 + s5,
+                total: s2.saturating_add(s4).saturating_add(s5),
             },
             discarded: self.discarded.load(Ordering::Relaxed),
             received: self.received_bytes.load(Ordering::Relaxed),

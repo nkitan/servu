@@ -32,12 +32,14 @@ server {
 
     location /status/ {
         allow 127.0.0.1;
+        allow ::1;
         deny all;
         status;
     }
 
     location = /metrics {
         allow 127.0.0.1;
+        allow ::1;
         deny all;
         prometheus;
     }

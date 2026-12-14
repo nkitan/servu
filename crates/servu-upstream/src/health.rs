@@ -16,6 +16,12 @@ use tokio::sync::watch;
 use crate::cluster::UpstreamCluster;
 use crate::peer::{UpstreamPeer, now_epoch_ms};
 
+/// Compiled active health check match assertions.
+struct CompiledHealthMatch {
+    rule: HealthMatchConfig,
+    body_regex: Option<Result<Regex, String>>,
+}
+
 /// Spawn background active health probes for all clusters that have `health_check` enabled.
 pub fn spawn_health_checkers(
     clusters: Vec<(Arc<UpstreamCluster>, bool)>, // `(cluster, is_http)`
@@ -31,7 +37,16 @@ pub fn spawn_health_checkers(
             .match_name
             .as_ref()
             .and_then(|n| matches.get(n))
-            .cloned();
+            .map(|rule| {
+                let body_regex = rule
+                    .body_regex
+                    .as_ref()
+                    .map(|pat| Regex::new(pat).map_err(|e| e.to_string()));
+                Arc::new(CompiledHealthMatch {
+                    rule: rule.clone(),
+                    body_regex,
+                })
+            });
         let mut rx = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -46,13 +61,39 @@ pub fn spawn_health_checkers(
                     break;
                 }
                 let peers = cluster.peers_snapshot_list();
+                let mut probe_tasks = tokio::task::JoinSet::new();
                 for peer in peers {
                     if peer.admin_down.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let passed =
-                        probe_single_peer(&cluster, &peer, is_http, match_rule.as_ref()).await;
-                    apply_probe_result(&cluster, &peer, passed);
+                    let c = Arc::clone(&cluster);
+                    let mr = match_rule.clone();
+                    probe_tasks.spawn(async move {
+                        let passed = probe_single_peer(&c, &peer, is_http, mr.as_deref()).await;
+                        apply_probe_result(&c, &peer, passed);
+                    });
+                }
+
+                // Wait for concurrent peer probes while staying responsive to shutdown/reload.
+                let mut cancelled = false;
+                loop {
+                    tokio::select! {
+                        next = probe_tasks.join_next() => {
+                            if next.is_none() {
+                                break;
+                            }
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                probe_tasks.abort_all();
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if cancelled {
+                    break;
                 }
 
                 let extra_ms = if jitter_ms > 0 {
@@ -64,8 +105,8 @@ pub fn spawn_health_checkers(
 
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_dur) => {}
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
+                    res = rx.changed() => {
+                        if res.is_err() || *rx.borrow() {
                             break;
                         }
                     }
@@ -82,12 +123,14 @@ async fn probe_single_peer(
     cluster: &UpstreamCluster,
     peer: &UpstreamPeer,
     is_http: bool,
-    match_rule: Option<&HealthMatchConfig>,
+    match_rule: Option<&CompiledHealthMatch>,
 ) -> bool {
     let target_addr = override_port(&peer.address, cluster.health_check.port);
     let timeout = cluster.health_check.timeout.max(Duration::from_millis(100));
+    let deadline = tokio::time::Instant::now() + timeout;
 
-    let Ok(Ok(mut stream)) = tokio::time::timeout(timeout, connect_host_port(&target_addr)).await
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout_at(deadline, connect_host_port(&target_addr)).await
     else {
         return false;
     };
@@ -96,13 +139,17 @@ async fn probe_single_peer(
         return true;
     }
 
-    let host_hdr = peer.address.split(':').next().unwrap_or(&peer.address);
+    let uri = &cluster.health_check.uri;
+    if uri.bytes().any(|b| b == b'\r' || b == b'\n' || b == b' ') {
+        return false;
+    }
+
+    let host_hdr = servu_core::variables::strip_host_port(&peer.address);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: servu-healthcheck/1.0\r\nConnection: close\r\n\r\n",
-        cluster.health_check.uri
+        "GET {uri} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: servu-healthcheck/1.0\r\nConnection: close\r\n\r\n",
     );
 
-    if tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+    if tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
         .await
         .ok()
         .and_then(Result::ok)
@@ -111,15 +158,27 @@ async fn probe_single_peer(
         return false;
     }
 
-    let mut buf = vec![0_u8; 8192];
-    let Ok(Ok(n)) = tokio::time::timeout(timeout, stream.read(&mut buf)).await else {
-        return false;
-    };
-    if n == 0 {
+    const MAX_PROBE_RESP: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 4096];
+    while buf.len() < MAX_PROBE_RESP {
+        let to_read = (MAX_PROBE_RESP - buf.len()).min(chunk.len());
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..to_read])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            _ => {
+                if buf.is_empty() {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    if buf.is_empty() {
         return false;
     }
 
-    let resp_str = String::from_utf8_lossy(&buf[..n]);
+    let resp_str = String::from_utf8_lossy(&buf);
     evaluate_http_probe_response(&resp_str, match_rule)
 }
 
@@ -145,7 +204,7 @@ fn override_port(address: &str, custom_port: Option<u16>) -> String {
     }
 }
 
-fn evaluate_http_probe_response(raw: &str, match_rule: Option<&HealthMatchConfig>) -> bool {
+fn evaluate_http_probe_response(raw: &str, match_rule: Option<&CompiledHealthMatch>) -> bool {
     let mut lines = raw.lines();
     let Some(status_line) = lines.next() else {
         return false;
@@ -156,9 +215,10 @@ fn evaluate_http_probe_response(raw: &str, match_rule: Option<&HealthMatchConfig
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
 
-    let Some(rule) = match_rule else {
+    let Some(compiled) = match_rule else {
         return (200..400).contains(&status_code);
     };
+    let rule = &compiled.rule;
 
     let in_range = status_code >= rule.expect_status_min && status_code <= rule.expect_status_max;
     let status_ok = if rule.expect_status_negated {
@@ -170,18 +230,27 @@ fn evaluate_http_probe_response(raw: &str, match_rule: Option<&HealthMatchConfig
         return false;
     }
 
-    let (headers_part, body_part) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
-    let headers_lower = headers_part.to_ascii_lowercase();
+    let (headers_part, body_part) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .unwrap_or((raw, ""));
 
     for (k, expected_val) in &rule.required_headers {
-        let k_low = format!("{}:", k.to_ascii_lowercase());
-        let found_line = headers_lower
-            .lines()
-            .find(|l| l.trim_start().starts_with(&k_low));
-        match (found_line, expected_val) {
+        let found_val = headers_part.lines().skip(1).find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case(k) {
+                Some(val.trim())
+            } else {
+                None
+            }
+        });
+        match (found_val, expected_val) {
             (None, _) => return false,
-            (Some(line), Some(val)) => {
-                if !line.contains(&val.to_ascii_lowercase()) {
+            (Some(actual_val), Some(val)) => {
+                if !actual_val
+                    .to_ascii_lowercase()
+                    .contains(&val.to_ascii_lowercase())
+                {
                     return false;
                 }
             }
@@ -189,11 +258,15 @@ fn evaluate_http_probe_response(raw: &str, match_rule: Option<&HealthMatchConfig
         }
     }
 
-    if let Some(ref pat) = rule.body_regex
-        && let Ok(re) = Regex::new(pat)
-        && !re.is_match(body_part)
-    {
-        return false;
+    if let Some(ref compiled_re) = compiled.body_regex {
+        match compiled_re {
+            Ok(re) => {
+                if !re.is_match(body_part) {
+                    return false;
+                }
+            }
+            Err(_) => return false, // Fail closed on invalid regex
+        }
     }
 
     true

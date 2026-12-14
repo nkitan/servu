@@ -14,5 +14,6 @@ crossbeam-utils.workspace = true
 dashmap.workspace = true
 http.workspace = true
 ipnet.workspace = true
+rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true

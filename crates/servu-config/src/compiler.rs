@@ -28,20 +28,28 @@ pub fn compile_ast(ast: ExpandedAst) -> Result<ServuConfig> {
         custom_directives: BTreeMap::new(),
     };
 
+    // Pass 1: apply top-level directives (including `-g` overrides like `strict_directives`)
+    // before compiling `events`, `http`, and `stream` blocks so defaults propagate cleanly.
     for stmt in &ast.statements {
-        match stmt {
-            Statement::Directive(d) => compile_top_directive(d, &mut cfg)?,
-            Statement::Block(b) => match b.name.as_str() {
-                "events" => compile_events_block(b, &mut cfg.events)?,
+        if let Statement::Directive(d) = stmt {
+            compile_top_directive(d, &mut cfg)?;
+        }
+    }
+
+    let strict = cfg.global.strict_directives;
+    for stmt in &ast.statements {
+        if let Statement::Block(b) = stmt {
+            match b.name.as_str() {
+                "events" => compile_events_block(b, &mut cfg.events, strict)?,
                 "http" => compile_http_block(
                     b,
                     &mut cfg.http,
                     &mut cfg.global,
                     &mut cfg.custom_directives,
                 )?,
-                "stream" => compile_stream_block(b, &mut cfg.stream, &cfg.http)?,
+                "stream" => compile_stream_block(b, &mut cfg.stream, &cfg.http, strict)?,
                 other => {
-                    if cfg.global.strict_directives {
+                    if strict {
                         return Err(dir_err(
                             &b.span,
                             format!("unknown top-level block '{other}'"),
@@ -52,7 +60,7 @@ pub fn compile_ast(ast: ExpandedAst) -> Result<ServuConfig> {
                         .or_default()
                         .push(b.args.clone());
                 }
-            },
+            }
         }
     }
 
@@ -66,6 +74,20 @@ fn dir_err(span: &Span, msg: impl Into<String>) -> ServuError {
         line: span.line,
         message: msg.into(),
     }
+}
+
+fn parse_percent_f64(span: &Span, val: &str, name: &str) -> Result<f64> {
+    let parsed: f64 = val
+        .trim_end_matches('%')
+        .parse()
+        .map_err(|_| dir_err(span, format!("invalid {name} percentage '{val}'")))?;
+    if !parsed.is_finite() || !(0.0..=100.0).contains(&parsed) {
+        return Err(dir_err(
+            span,
+            format!("{name} percentage must be between 0 and 100, got '{val}'"),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_bool(span: &Span, val: &str) -> Result<bool> {
@@ -368,10 +390,8 @@ fn try_compile_shared_engine_directive(
         }
         "default_retry_budget_percent" => {
             expect_min_args(d, 1)?;
-            http.default_retry_budget_percent = d.args[0]
-                .trim_end_matches('%')
-                .parse()
-                .map_err(|_| dir_err(&d.span, "invalid retry budget percentage"))?;
+            http.default_retry_budget_percent =
+                parse_percent_f64(&d.span, &d.args[0], "default_retry_budget_percent")?;
         }
         "default_retry_min_concurrency" => {
             expect_min_args(d, 1)?;
@@ -714,7 +734,7 @@ fn try_compile_shared_engine_directive(
     Ok(true)
 }
 
-fn compile_events_block(b: &BlockNode, events: &mut EventsConfig) -> Result<()> {
+fn compile_events_block(b: &BlockNode, events: &mut EventsConfig, strict: bool) -> Result<()> {
     for stmt in &b.body {
         if let Statement::Directive(d) = stmt {
             match d.name.as_str() {
@@ -746,7 +766,14 @@ fn compile_events_block(b: &BlockNode, events: &mut EventsConfig) -> Result<()> 
                         .parse()
                         .map_err(|_| dir_err(&d.span, "invalid worker_aio_requests"))?;
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown events directive '{other}'"),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -759,6 +786,7 @@ fn compile_http_block(
     global: &mut GlobalConfig,
     custom: &mut BTreeMap<String, Vec<Vec<String>>>,
 ) -> Result<()> {
+    let mut server_blocks: Vec<&BlockNode> = Vec::new();
     for stmt in &b.body {
         match stmt {
             Statement::Directive(d) => {
@@ -1018,7 +1046,7 @@ fn compile_http_block(
                 "geo" => http.geos.push(compile_geo_block(blk)?),
                 "split_clients" => http.split_clients.push(compile_split_clients_block(blk)?),
                 "match" => {
-                    let m = compile_match_block(blk)?;
+                    let m = compile_match_block(blk, global.strict_directives)?;
                     http.health_matches.insert(m.name.clone(), m);
                 }
                 "upstream" => {
@@ -1026,12 +1054,12 @@ fn compile_http_block(
                         blk,
                         &http.default_circuit_breaker,
                         &http.default_outlier_detection,
+                        global.strict_directives,
                     )?;
                     http.upstreams.insert(u.name.clone(), u);
                 }
                 "server" => {
-                    let srv = compile_http_server_block(blk, http)?;
-                    http.servers.push(srv);
+                    server_blocks.push(blk);
                 }
                 other => {
                     if global.strict_directives {
@@ -1044,6 +1072,10 @@ fn compile_http_block(
                 }
             },
         }
+    }
+    for srv_blk in server_blocks {
+        let srv = compile_http_server_block(srv_blk, http, global.strict_directives)?;
+        http.servers.push(srv);
     }
     Ok(())
 }
@@ -1162,12 +1194,7 @@ fn compile_split_clients_block(b: &BlockNode) -> Result<SplitClientsConfig> {
             let pct = if d.name == "*" {
                 100.0
             } else {
-                d.name.trim_end_matches('%').parse::<f64>().map_err(|_| {
-                    dir_err(
-                        &d.span,
-                        format!("invalid split_clients bucket '{}'", d.name),
-                    )
-                })?
+                parse_percent_f64(&d.span, &d.name, "split_clients bucket")?
             };
             buckets.push((pct, d.args[0].clone()));
         }
@@ -1179,7 +1206,7 @@ fn compile_split_clients_block(b: &BlockNode) -> Result<SplitClientsConfig> {
     })
 }
 
-fn compile_match_block(b: &BlockNode) -> Result<HealthMatchConfig> {
+fn compile_match_block(b: &BlockNode, strict: bool) -> Result<HealthMatchConfig> {
     if b.args.is_empty() {
         return Err(dir_err(&b.span, "match block requires a name"));
     }
@@ -1197,14 +1224,40 @@ fn compile_match_block(b: &BlockNode) -> Result<HealthMatchConfig> {
                         m.expect_status_negated = true;
                         idx = 1;
                     }
-                    if let Some(arg) = d.args.get(idx) {
-                        if let Some((lo, hi)) = arg.split_once('-') {
-                            m.expect_status_min = lo.parse().unwrap_or(200);
-                            m.expect_status_max = hi.parse().unwrap_or(399);
-                        } else if let Ok(code) = arg.parse::<u16>() {
-                            m.expect_status_min = code;
-                            m.expect_status_max = code;
+                    let arg = d
+                        .args
+                        .get(idx)
+                        .ok_or_else(|| dir_err(&d.span, "match status requires a code or range"))?;
+                    if let Some((lo, hi)) = arg.split_once('-') {
+                        let lo_code: u16 = lo
+                            .parse()
+                            .map_err(|_| dir_err(&d.span, format!("invalid status min '{lo}'")))?;
+                        let hi_code: u16 = hi
+                            .parse()
+                            .map_err(|_| dir_err(&d.span, format!("invalid status max '{hi}'")))?;
+                        if !(100..=599).contains(&lo_code)
+                            || !(100..=599).contains(&hi_code)
+                            || lo_code > hi_code
+                        {
+                            return Err(dir_err(
+                                &d.span,
+                                format!("invalid match status range '{arg}'"),
+                            ));
                         }
+                        m.expect_status_min = lo_code;
+                        m.expect_status_max = hi_code;
+                    } else {
+                        let code: u16 = arg.parse().map_err(|_| {
+                            dir_err(&d.span, format!("invalid status code '{arg}'"))
+                        })?;
+                        if !(100..=599).contains(&code) {
+                            return Err(dir_err(
+                                &d.span,
+                                format!("match status code out of range: '{arg}'"),
+                            ));
+                        }
+                        m.expect_status_min = code;
+                        m.expect_status_max = code;
                     }
                 }
                 "header" => {
@@ -1222,7 +1275,14 @@ fn compile_match_block(b: &BlockNode) -> Result<HealthMatchConfig> {
                     let pat = d.args.last().cloned().unwrap_or_default();
                     m.body_regex = Some(pat);
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown match directive '{other}'"),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1233,6 +1293,7 @@ fn compile_upstream_block(
     b: &BlockNode,
     default_cb: &CircuitBreakerConfig,
     default_od: &OutlierDetectionConfig,
+    strict: bool,
 ) -> Result<UpstreamConfig> {
     if b.args.is_empty() {
         return Err(dir_err(&b.span, "upstream block requires a cluster name"));
@@ -1483,9 +1544,23 @@ fn compile_upstream_block(
                     cfg.servers.push(parse_upstream_server(d)?);
                 }
                 "ntlm" => {}
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown upstream directive '{other}'"),
+                        ));
+                    }
+                }
             },
-            Statement::Block(_) => {}
+            Statement::Block(blk) => {
+                if strict {
+                    return Err(dir_err(
+                        &blk.span,
+                        format!("unexpected block '{}' inside upstream", blk.name),
+                    ));
+                }
+            }
         }
     }
 
@@ -1651,7 +1726,11 @@ fn parse_listen_socket_addr(span: &Span, raw: &str) -> Result<SocketAddr> {
     Err(dir_err(span, format!("invalid listen address '{raw}'")))
 }
 
-fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpServerConfig> {
+fn compile_http_server_block(
+    b: &BlockNode,
+    http: &HttpConfig,
+    strict: bool,
+) -> Result<HttpServerConfig> {
     let mut srv = HttpServerConfig {
         listens: Vec::new(),
         server_names: Vec::new(),
@@ -1841,12 +1920,26 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
                 "access_log" => {
                     srv.access_log = Some(parse_access_log(d)?);
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown server directive '{other}'"),
+                        ));
+                    }
+                }
             },
             Statement::Block(blk) if blk.name == "location" => {
                 location_blocks.push(blk);
             }
-            Statement::Block(_) => {}
+            Statement::Block(blk) => {
+                if strict {
+                    return Err(dir_err(
+                        &blk.span,
+                        format!("unknown server block '{}'", blk.name),
+                    ));
+                }
+            }
         }
     }
 
@@ -1859,7 +1952,7 @@ fn compile_http_server_block(b: &BlockNode, http: &HttpConfig) -> Result<HttpSer
 
     for loc_blk in location_blocks {
         srv.locations
-            .push(compile_location_block(loc_blk, &srv, http)?);
+            .push(compile_location_block(loc_blk, &srv, http, strict)?);
     }
 
     if srv.locations.is_empty() {
@@ -1900,6 +1993,7 @@ fn compile_location_block(
     b: &BlockNode,
     srv: &HttpServerConfig,
     http: &HttpConfig,
+    strict: bool,
 ) -> Result<LocationConfig> {
     if b.args.is_empty() {
         return Err(dir_err(&b.span, "location block requires a URI pattern"));
@@ -2163,12 +2257,11 @@ fn compile_location_block(
                 // Envoy per-route directives
                 "retry_budget_percent" => {
                     expect_min_args(d, 1)?;
-                    loc.retry_budget_percent = Some(
-                        d.args[0]
-                            .trim_end_matches('%')
-                            .parse()
-                            .map_err(|_| dir_err(&d.span, "invalid retry_budget_percent"))?,
-                    );
+                    loc.retry_budget_percent = Some(parse_percent_f64(
+                        &d.span,
+                        &d.args[0],
+                        "retry_budget_percent",
+                    )?);
                 }
                 "retry_backoff_base" => {
                     expect_min_args(d, 1)?;
@@ -2200,17 +2293,13 @@ fn compile_location_block(
                 }
                 "shadow_sample_percent" => {
                     expect_min_args(d, 1)?;
-                    loc.shadow_sample_percent = d.args[0]
-                        .trim_end_matches('%')
-                        .parse()
-                        .map_err(|_| dir_err(&d.span, "invalid shadow_sample_percent"))?;
+                    loc.shadow_sample_percent =
+                        parse_percent_f64(&d.span, &d.args[0], "shadow_sample_percent")?;
                 }
                 "fault_delay_percent" => {
                     expect_min_args(d, 1)?;
-                    loc.fault_delay_percent = d.args[0]
-                        .trim_end_matches('%')
-                        .parse()
-                        .map_err(|_| dir_err(&d.span, "invalid fault_delay_percent"))?;
+                    loc.fault_delay_percent =
+                        parse_percent_f64(&d.span, &d.args[0], "fault_delay_percent")?;
                 }
                 "fault_delay_duration" => {
                     expect_min_args(d, 1)?;
@@ -2218,10 +2307,8 @@ fn compile_location_block(
                 }
                 "fault_abort_percent" => {
                     expect_min_args(d, 1)?;
-                    loc.fault_abort_percent = d.args[0]
-                        .trim_end_matches('%')
-                        .parse()
-                        .map_err(|_| dir_err(&d.span, "invalid fault_abort_percent"))?;
+                    loc.fault_abort_percent =
+                        parse_percent_f64(&d.span, &d.args[0], "fault_abort_percent")?;
                 }
                 "fault_abort_status" => {
                     expect_min_args(d, 1)?;
@@ -2362,8 +2449,22 @@ fn compile_location_block(
                         .unwrap_or(503);
                     loc.special_handler = Some(SpecialHandler::Tarpit { delay, status });
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown location directive '{other}'"),
+                        ));
+                    }
+                }
             }
+        } else if let Statement::Block(blk) = stmt
+            && strict
+        {
+            return Err(dir_err(
+                &blk.span,
+                format!("unexpected block '{}' inside location", blk.name),
+            ));
         }
     }
 
@@ -2482,15 +2583,22 @@ fn parse_outbound_proxy_protocol(span: &Span, val: &str) -> Result<OutboundProxy
     }
 }
 
-fn compile_stream_block(b: &BlockNode, stream: &mut StreamConfig, http: &HttpConfig) -> Result<()> {
+fn compile_stream_block(
+    b: &BlockNode,
+    stream: &mut StreamConfig,
+    http: &HttpConfig,
+    strict: bool,
+) -> Result<()> {
+    let mut server_blocks: Vec<&BlockNode> = Vec::new();
     for stmt in &b.body {
-        if let Statement::Block(blk) = stmt {
-            match blk.name.as_str() {
+        match stmt {
+            Statement::Block(blk) => match blk.name.as_str() {
                 "upstream" => {
                     let u = compile_upstream_block(
                         blk,
                         &http.default_circuit_breaker,
                         &http.default_outlier_detection,
+                        strict,
                     )?;
                     stream.upstreams.insert(u.name.clone(), u);
                 }
@@ -2501,13 +2609,33 @@ fn compile_stream_block(b: &BlockNode, stream: &mut StreamConfig, http: &HttpCon
                     }
                 }
                 "server" => {
-                    stream
-                        .servers
-                        .push(compile_stream_server_block(blk, &stream.sni_routes)?);
+                    server_blocks.push(blk);
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &blk.span,
+                            format!("unknown stream block '{other}'"),
+                        ));
+                    }
+                }
+            },
+            Statement::Directive(d) => {
+                if strict {
+                    return Err(dir_err(
+                        &d.span,
+                        format!("unknown stream directive '{}'", d.name),
+                    ));
+                }
             }
         }
+    }
+    for blk in server_blocks {
+        stream.servers.push(compile_stream_server_block(
+            blk,
+            &stream.sni_routes,
+            strict,
+        )?);
     }
     Ok(())
 }
@@ -2515,6 +2643,7 @@ fn compile_stream_block(b: &BlockNode, stream: &mut StreamConfig, http: &HttpCon
 fn compile_stream_server_block(
     b: &BlockNode,
     global_sni_routes: &HashMap<String, String>,
+    strict: bool,
 ) -> Result<StreamServerConfig> {
     let mut srv = StreamServerConfig {
         listens: Vec::new(),
@@ -2586,8 +2715,22 @@ fn compile_stream_server_block(
                 "limit_conn" => {
                     srv.limit_conn = Some(parse_limit_conn_binding(d)?);
                 }
-                _ => {}
+                other => {
+                    if strict {
+                        return Err(dir_err(
+                            &d.span,
+                            format!("unknown stream server directive '{other}'"),
+                        ));
+                    }
+                }
             }
+        } else if let Statement::Block(blk) = stmt
+            && strict
+        {
+            return Err(dir_err(
+                &blk.span,
+                format!("unexpected block '{}' inside stream server", blk.name),
+            ));
         }
     }
 
@@ -2609,6 +2752,17 @@ fn compile_stream_server_block(
 
 /// Cross-reference & regex compilation validator run on `servu -t` and before hot reloads.
 fn validate_config(cfg: &ServuConfig) -> Result<()> {
+    for m in cfg.http.health_matches.values() {
+        if let Some(ref pat) = m.body_regex {
+            Regex::new(pat).map_err(|e| {
+                ServuError::ConfigValidation(format!(
+                    "invalid health match '{}' body regex '{pat}': {e}",
+                    m.name
+                ))
+            })?;
+        }
+    }
+
     for u in cfg.http.upstreams.values() {
         if u.servers.is_empty() && u.state_file.is_none() {
             return Err(ServuError::ConfigValidation(format!(
@@ -2619,6 +2773,21 @@ fn validate_config(cfg: &ServuConfig) -> Result<()> {
     }
 
     for srv in &cfg.http.servers {
+        if let Some(ref ret) = srv.return_action
+            && !(100..=599).contains(&ret.status)
+        {
+            return Err(ServuError::ConfigValidation(format!(
+                "invalid server return status code {}",
+                ret.status
+            )));
+        }
+        for &code in srv.error_pages.keys() {
+            if !(300..=599).contains(&code) {
+                return Err(ServuError::ConfigValidation(format!(
+                    "invalid server error_page status code {code}"
+                )));
+            }
+        }
         for name in &srv.server_names {
             if let Some(pat) = name.strip_prefix('~') {
                 Regex::new(pat).map_err(|e| {
@@ -2634,6 +2803,14 @@ fn validate_config(cfg: &ServuConfig) -> Result<()> {
         }
 
         for loc in &srv.locations {
+            if let Some(ref ret) = loc.return_action
+                && !(100..=599).contains(&ret.status)
+            {
+                return Err(ServuError::ConfigValidation(format!(
+                    "location '{}' has invalid return status code {}",
+                    loc.pattern, ret.status
+                )));
+            }
             if matches!(
                 loc.modifier,
                 LocationModifier::RegexCaseSensitive | LocationModifier::RegexCaseInsensitive
@@ -2689,6 +2866,17 @@ fn validate_config(cfg: &ServuConfig) -> Result<()> {
             return Err(ServuError::ConfigValidation(format!(
                 "stream upstream '{}' defines no servers and no state file",
                 u.name
+            )));
+        }
+    }
+
+    for srv in &cfg.stream.servers {
+        if let Some(ref lc) = srv.limit_conn
+            && !cfg.http.limit_conn_zones.contains_key(&lc.zone)
+        {
+            return Err(ServuError::ConfigValidation(format!(
+                "stream server references undefined limit_conn zone '{}'",
+                lc.zone
             )));
         }
     }

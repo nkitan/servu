@@ -58,7 +58,7 @@ docker run --rm -p 8080:8080 --read-only --cap-drop=ALL servu:local
 docker compose up --build
 ```
 
-With `docker compose up`, try:
+With `docker compose up` (bound to `127.0.0.1` for local safety), try:
 - `http://localhost:8080/` (static site) and `http://localhost:8080/app/` (load-balanced & cached proxy to `backend-a` / `backend-b`)
 - `https://localhost:8443/app/` (HTTP/2 & HTTP/3 QUIC)
 - `http://localhost:8080/status/`, `http://localhost:8080/api/9/`, `http://localhost:8080/metrics`, `http://localhost:8080/stats`
