@@ -368,6 +368,30 @@ fn try_compile_shared_engine_directive(
             expect_min_args(d, 1)?;
             global.layered_runtime_admin_enabled = parse_bool(&d.span, &d.args[0])?;
         }
+        "docker_socket" | "podman_socket" | "container_socket" => {
+            expect_min_args(d, 1)?;
+            global.docker_socket = Some(d.args[0].clone());
+        }
+        "docker_exposed_by_default" => {
+            expect_min_args(d, 1)?;
+            global.docker_exposed_by_default = parse_bool(&d.span, &d.args[0])?;
+        }
+        "docker_network" => {
+            expect_min_args(d, 1)?;
+            global.docker_network = Some(d.args[0].clone());
+        }
+        "docker_default_listen" => {
+            expect_min_args(d, 1)?;
+            global.docker_default_listen = Some(parse_listen_directive(d, http.http2_enabled)?);
+        }
+        "docker_watch" => {
+            expect_min_args(d, 1)?;
+            global.docker_watch = parse_bool(&d.span, &d.args[0])?;
+        }
+        "docker_poll_interval" => {
+            expect_min_args(d, 1)?;
+            global.docker_poll_interval = parse_duration(&d.args[0])?;
+        }
         "tracing_provider" => {
             expect_min_args(d, 1)?;
             http.tracing_provider = d.args[0].clone();
