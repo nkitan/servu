@@ -1,3 +1,10 @@
 /target
 *.log
 *.pid
+
+# Secrets / local credentials (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
