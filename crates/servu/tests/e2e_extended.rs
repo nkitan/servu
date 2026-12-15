@@ -740,15 +740,25 @@ fn live_api_config_tweaks_without_restart() {
     assert!(cfg_json.contains("200 OK"), "{cfg_json}");
     assert!(cfg_json.contains("servers"), "{cfg_json}");
 
-    let cfg_conf = http_req(port, "GET", "/api/9/servu/config?format=conf", "localhost", "");
+    let cfg_conf = http_req(
+        port,
+        "GET",
+        "/api/9/servu/config?format=conf",
+        "localhost",
+        "",
+    );
     assert!(cfg_conf.contains("200 OK"), "{cfg_conf}");
     assert!(cfg_conf.contains("server {"), "{cfg_conf}");
 
     // 2. Create a brand-new upstream cluster on the fly
-    let up_body = format!(
-        r#"{{"name":"dyn_be","servers":[{{"address":"127.0.0.1:{be_port}"}}]}}"#
+    let up_body = format!(r#"{{"name":"dyn_be","servers":[{{"address":"127.0.0.1:{be_port}"}}]}}"#);
+    let up_res = http_req(
+        port,
+        "POST",
+        "/api/9/servu/http/upstreams",
+        "localhost",
+        &up_body,
     );
-    let up_res = http_req(port, "POST", "/api/9/servu/http/upstreams", "localhost", &up_body);
     assert!(up_res.contains("201 Created"), "{up_res}");
 
     // 3. Add a new location routing /dyn/ to dyn_be without restart
@@ -765,7 +775,8 @@ fn live_api_config_tweaks_without_restart() {
     assert!(dyn_resp.ends_with("from-dyn-backend"), "{dyn_resp}");
 
     // 4. Patch the location on the fly to inject a response header
-    let patch_body = r#"{"add_headers":[{"name":"X-Tweaked","value_template":"yes","always":true}]}"#;
+    let patch_body =
+        r#"{"add_headers":[{"name":"X-Tweaked","value_template":"yes","always":true}]}"#;
     let patch_res = http_req(
         port,
         "PATCH",
@@ -784,13 +795,25 @@ fn live_api_config_tweaks_without_restart() {
     let srv_body = format!(
         r#"{{"listens":[{{"addr":"127.0.0.1:{port2}"}}],"locations":[{{"pattern":"/","return_action":{{"status":200,"body_or_url":"port2-live"}}}}]}}"#
     );
-    let srv_res = http_req(port, "POST", "/api/9/servu/http/servers", "localhost", &srv_body);
+    let srv_res = http_req(
+        port,
+        "POST",
+        "/api/9/servu/http/servers",
+        "localhost",
+        &srv_body,
+    );
     assert!(srv_res.contains("201 Created"), "{srv_res}");
     let p2_resp = http_req(port2, "GET", "/", "localhost", "");
     assert!(p2_resp.ends_with("port2-live"), "{p2_resp}");
 
     // 6. Delete the second server on the fly
-    let del_res = http_req(port, "DELETE", "/api/9/servu/http/servers/1", "localhost", "");
+    let del_res = http_req(
+        port,
+        "DELETE",
+        "/api/9/servu/http/servers/1",
+        "localhost",
+        "",
+    );
     assert!(del_res.contains("200 OK"), "{del_res}");
 }
 
@@ -853,13 +876,20 @@ fn podman_docker_config_generation_and_live_sync() {
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let generated_conf = String::from_utf8_lossy(&cli_out.stdout);
-    assert!(generated_conf.contains("upstream docker_pod_local"), "{generated_conf}");
-    assert!(generated_conf.contains("server_name pod.local;"), "{generated_conf}");
+    assert!(
+        generated_conf.contains("upstream docker_pod_local"),
+        "{generated_conf}"
+    );
+    assert!(
+        generated_conf.contains("server_name pod.local;"),
+        "{generated_conf}"
+    );
     assert!(
         generated_conf.contains(&format!("127.0.0.1:{be_port}")),
         "{generated_conf}"
     );
-    servu_config::compile_str(&generated_conf, Path::new(".")).expect("generated conf must compile");
+    servu_config::compile_str(&generated_conf, Path::new("."))
+        .expect("generated conf must compile");
 
     // 2. Start live servu with docker_socket and test API generate, sync, and live container override
     let _srv = LiveServu::start(Some(proxy_port), |d| {
@@ -891,7 +921,10 @@ fn podman_docker_config_generation_and_live_sync() {
 
     // Route traffic to the synced container!
     let proxied = http_req(proxy_port, "GET", "/", "pod.local", "");
-    assert!(proxied.ends_with("hello-from-podman-container"), "{proxied}");
+    assert!(
+        proxied.ends_with("hello-from-podman-container"),
+        "{proxied}"
+    );
 
     // Tweak the container on the fly via API without restart
     let ov_resp = http_req(

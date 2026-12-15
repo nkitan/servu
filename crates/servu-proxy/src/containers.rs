@@ -344,7 +344,12 @@ fn resolve_container_addr(
                 .find(|p| p.kind.eq_ignore_ascii_case("tcp") && p.private_port > 0)
                 .map(|p| p.private_port)
         })
-        .or_else(|| c.ports.iter().find(|p| p.private_port > 0).map(|p| p.private_port))
+        .or_else(|| {
+            c.ports
+                .iter()
+                .find(|p| p.private_port > 0)
+                .map(|p| p.private_port)
+        })
         .unwrap_or(80);
 
     if let Some(ref net_settings) = c.network_settings {
@@ -366,14 +371,14 @@ fn resolve_container_addr(
 
     // Fallback to published host port if container IP is unavailable (e.g. rootless Podman slirp4netns/pasta)
     if let Some(p) = c.ports.iter().find(|p| {
-        p.public_port.is_some() && (explicit_port.is_none() || explicit_port == Some(p.private_port))
+        p.public_port.is_some()
+            && (explicit_port.is_none() || explicit_port == Some(p.private_port))
     }) && let Some(pub_port) = p.public_port
     {
-        let host_ip = p
-            .ip
-            .as_deref()
-            .filter(|ip| !ip.is_empty() && *ip != "0.0.0.0" && *ip != "::")
-            .unwrap_or("127.0.0.1");
+        let host_ip =
+            p.ip.as_deref()
+                .filter(|ip| !ip.is_empty() && *ip != "0.0.0.0" && *ip != "::")
+                .unwrap_or("127.0.0.1");
         return Some(format_host_port(host_ip, pub_port));
     }
 
@@ -398,7 +403,11 @@ fn parse_traefik_rule(rule: &str) -> (Vec<String>, Option<String>) {
         if let Some(end) = after.find(')') {
             let inner = &after[..end];
             for part in inner.split(',') {
-                let cleaned = part.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+                let cleaned = part
+                    .trim()
+                    .trim_matches('`')
+                    .trim_matches('"')
+                    .trim_matches('\'');
                 if !cleaned.is_empty() {
                     hosts.push(cleaned.to_string());
                 }
@@ -483,9 +492,7 @@ pub fn generate_from_containers(
 
     for c in containers {
         let name = container_name(c);
-        let ov = overrides
-            .get(&c.id)
-            .or_else(|| overrides.get(&name));
+        let ov = overrides.get(&c.id).or_else(|| overrides.get(&name));
 
         let enabled_by_label = c
             .labels
@@ -660,7 +667,11 @@ pub fn generate_from_containers(
             .map(|s| sanitize_ident(s))
             .unwrap_or_else(|| {
                 let primary_host = hosts.first().map(String::as_str).unwrap_or("default");
-                let path_part = if path_str == "/" { "" } else { path_str.as_str() };
+                let path_part = if path_str == "/" {
+                    ""
+                } else {
+                    path_str.as_str()
+                };
                 format!(
                     "docker_{}{}",
                     sanitize_ident(primary_host),
@@ -672,35 +683,37 @@ pub fn generate_from_containers(
                 )
             });
 
-        let up_entry = http_upstreams.entry(upstream_name.clone()).or_insert_with(|| {
-            let mut u = UpstreamConfig {
-                name: upstream_name.clone(),
-                zone_name: Some(upstream_name.clone()),
-                zone_size_bytes: 1024 * 1024,
-                ..Default::default()
-            };
-            if let Some(lb) = c.labels.get("servu.lb_method") {
-                u.method = match lb.to_ascii_lowercase().as_str() {
-                    "least_conn" => LoadBalanceMethod::LeastConn,
-                    "ip_hash" => LoadBalanceMethod::IpHash,
-                    "peak_ewma" => LoadBalanceMethod::PeakEwma,
-                    "random" => LoadBalanceMethod::Random {
-                        two: false,
-                        sub_strategy: RandomSubStrategy::LeastConn,
-                    },
-                    _ => LoadBalanceMethod::RoundRobin,
+        let up_entry = http_upstreams
+            .entry(upstream_name.clone())
+            .or_insert_with(|| {
+                let mut u = UpstreamConfig {
+                    name: upstream_name.clone(),
+                    zone_name: Some(upstream_name.clone()),
+                    zone_size_bytes: 1024 * 1024,
+                    ..Default::default()
                 };
-            }
-            if let Some(hc) = c.labels.get("servu.health_check") {
-                u.health_check.enabled = true;
-                u.health_check.uri = if hc.starts_with('/') {
-                    hc.clone()
-                } else {
-                    "/healthz".into()
-                };
-            }
-            u
-        });
+                if let Some(lb) = c.labels.get("servu.lb_method") {
+                    u.method = match lb.to_ascii_lowercase().as_str() {
+                        "least_conn" => LoadBalanceMethod::LeastConn,
+                        "ip_hash" => LoadBalanceMethod::IpHash,
+                        "peak_ewma" => LoadBalanceMethod::PeakEwma,
+                        "random" => LoadBalanceMethod::Random {
+                            two: false,
+                            sub_strategy: RandomSubStrategy::LeastConn,
+                        },
+                        _ => LoadBalanceMethod::RoundRobin,
+                    };
+                }
+                if let Some(hc) = c.labels.get("servu.health_check") {
+                    u.health_check.enabled = true;
+                    u.health_check.uri = if hc.starts_with('/') {
+                        hc.clone()
+                    } else {
+                        "/healthz".into()
+                    };
+                }
+                u
+            });
 
         let mut peer = UpstreamServerConfig::new(backend_addr.clone());
         if let Some(w) = ov
@@ -811,12 +824,13 @@ pub fn generate_from_containers(
             }
 
             // Standard reverse-proxy headers
-            loc.proxy_set_headers
-                .push(("Host".into(), "$host".into()));
+            loc.proxy_set_headers.push(("Host".into(), "$host".into()));
             loc.proxy_set_headers
                 .push(("X-Real-IP".into(), "$remote_addr".into()));
-            loc.proxy_set_headers
-                .push(("X-Forwarded-For".into(), "$proxy_add_x_forwarded_for".into()));
+            loc.proxy_set_headers.push((
+                "X-Forwarded-For".into(),
+                "$proxy_add_x_forwarded_for".into(),
+            ));
             loc.proxy_set_headers
                 .push(("X-Forwarded-Proto".into(), "$scheme".into()));
 
@@ -1018,10 +1032,7 @@ pub fn render_generated_conf(
             out.push_str(&format!("        ssl_certificate {};\n", cert.display()));
         }
         if let Some(ref key) = srv.ssl_certificate_key {
-            out.push_str(&format!(
-                "        ssl_certificate_key {};\n",
-                key.display()
-            ));
+            out.push_str(&format!("        ssl_certificate_key {};\n", key.display()));
         }
         if let Some(max_body) = srv.client_max_body_size {
             out.push_str(&format!("        client_max_body_size {max_body};\n"));
@@ -1211,13 +1222,15 @@ mod tests {
         assert_eq!(up.servers[1].address, "172.17.0.3:8080");
 
         assert_eq!(generated.http_servers.len(), 1);
-        assert_eq!(generated.http_servers[0].server_names, vec!["app.example.com"]);
+        assert_eq!(
+            generated.http_servers[0].server_names,
+            vec!["app.example.com"]
+        );
         assert_eq!(generated.http_servers[0].locations.len(), 1);
 
         // Generated .conf text must compile cleanly with servu_config::compile_str!
-        let compiled =
-            servu_config::compile_str(&generated.conf_text, std::path::Path::new("."))
-                .expect("compile");
+        let compiled = servu_config::compile_str(&generated.conf_text, std::path::Path::new("."))
+            .expect("compile");
         assert_eq!(compiled.http.servers.len(), 1);
         assert_eq!(compiled.http.upstreams.len(), 1);
     }

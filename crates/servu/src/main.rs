@@ -651,7 +651,11 @@ impl ServuRuntimeController {
         })
     }
 
-    async fn sync_containers_inner(&self, req: ContainerSyncPayload, apply: bool) -> Result<Value, String> {
+    async fn sync_containers_inner(
+        &self,
+        req: ContainerSyncPayload,
+        apply: bool,
+    ) -> Result<Value, String> {
         let cfg = self.current_config();
         let sock_spec = req
             .socket
@@ -730,26 +734,34 @@ impl RuntimeConfigController for ServuRuntimeController {
         self.swap
             .upgrade()
             .map(|s| Arc::clone(&s.load().config))
-            .unwrap_or_else(|| Arc::new(ServuConfig {
-                root_file: self.conf_path.clone(),
-                loaded_files: BTreeMap::new(),
-                global: Default::default(),
-                events: Default::default(),
-                http: Default::default(),
-                stream: Default::default(),
-                custom_directives: BTreeMap::new(),
-            }))
+            .unwrap_or_else(|| {
+                Arc::new(ServuConfig {
+                    root_file: self.conf_path.clone(),
+                    loaded_files: BTreeMap::new(),
+                    global: Default::default(),
+                    events: Default::default(),
+                    http: Default::default(),
+                    stream: Default::default(),
+                    custom_directives: BTreeMap::new(),
+                })
+            })
     }
 
-    fn apply_config(&self, new_config: ServuConfig) -> BoxFuture<'_, Result<ConfigApplyResult, String>> {
+    fn apply_config(
+        &self,
+        new_config: ServuConfig,
+    ) -> BoxFuture<'_, Result<ConfigApplyResult, String>> {
         Box::pin(self.apply_config_inner(new_config))
     }
 
     fn reload_from_disk(&self) -> BoxFuture<'_, Result<ConfigApplyResult, String>> {
         Box::pin(async move {
-            let (new_cfg, _) =
-                load_config(&self.conf_path, self.prefix.as_deref(), self.globals.as_deref())
-                    .map_err(|e| format!("reload failed: {e}"))?;
+            let (new_cfg, _) = load_config(
+                &self.conf_path,
+                self.prefix.as_deref(),
+                self.globals.as_deref(),
+            )
+            .map_err(|e| format!("reload failed: {e}"))?;
             self.apply_config_inner(new_cfg).await
         })
     }
@@ -871,9 +883,14 @@ fn start_background_tasks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) 
         Arc::clone(&state.upstreams),
         rx.clone(),
     );
-    spawn_acme_workers(&state.config.http, Arc::clone(&state.cert_resolver), rx.clone());
+    spawn_acme_workers(
+        &state.config.http,
+        Arc::clone(&state.cert_resolver),
+        rx.clone(),
+    );
 
-    if state.config.global.docker_socket.is_some() && state.config.global.docker_watch
+    if state.config.global.docker_socket.is_some()
+        && state.config.global.docker_watch
         && let Some(ref ctrl) = state.controller
     {
         let ctrl_arc = Arc::clone(ctrl);
@@ -888,7 +905,10 @@ fn start_background_tasks(state: &ProxyRuntimeState, rx: watch::Receiver<bool>) 
                 if *stop_rx.borrow() {
                     break;
                 }
-                if let Err(e) = ctrl_arc.sync_containers(ContainerSyncPayload::default()).await {
+                if let Err(e) = ctrl_arc
+                    .sync_containers(ContainerSyncPayload::default())
+                    .await
+                {
                     warn!(error = %e, "container discovery sync failed");
                 }
                 tokio::select! {
@@ -931,7 +951,8 @@ async fn run_worker(
         Arc::clone(&telemetry),
         Arc::clone(&keyvals),
     );
-    let ctrl_dyn: Arc<dyn RuntimeConfigController> = Arc::clone(&controller) as Arc<dyn RuntimeConfigController>;
+    let ctrl_dyn: Arc<dyn RuntimeConfigController> =
+        Arc::clone(&controller) as Arc<dyn RuntimeConfigController>;
     let state = build_state(
         Arc::clone(&cfg),
         &telemetry,
