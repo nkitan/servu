@@ -49,16 +49,37 @@ impl LiveServu {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("servu.conf");
         std::fs::write(&conf, conf_fn(dir.path())).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_servu"))
-            .arg("-c")
-            .arg(&conf)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let spawn_child = || {
+            Command::new(env!("CARGO_BIN_EXE_servu"))
+                .arg("-c")
+                .arg(&conf)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut child = spawn_child();
         if let Some(p) = wait_port {
+            // free_port() releases the listener before servu binds, so a
+            // parallel test can grab the same ephemeral port first. Our
+            // child then exits on bind failure while the contender's server
+            // accepts connections — detect the exit and respawn instead of
+            // silently talking to the wrong server.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while TcpStream::connect(("127.0.0.1", p)).is_err() {
+            loop {
+                match child.try_wait().unwrap() {
+                    Some(_) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "servu repeatedly failed to bind port {p}"
+                        );
+                        thread::sleep(Duration::from_millis(120));
+                        child = spawn_child();
+                        continue;
+                    }
+                    None if TcpStream::connect(("127.0.0.1", p)).is_ok() => break,
+                    None => {}
+                }
                 assert!(Instant::now() < deadline, "servu did not bind port {p}");
                 thread::sleep(Duration::from_millis(40));
             }
