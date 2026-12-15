@@ -53,12 +53,17 @@ pub struct ContainerSyncPayload {
 /// Live runtime controller enabling zero-restart config tweaks and Docker/Podman sync.
 pub trait RuntimeConfigController: Send + Sync + std::fmt::Debug {
     fn current_config(&self) -> Arc<ServuConfig>;
-    fn apply_config(&self, new_config: ServuConfig) -> BoxFuture<'_, Result<ConfigApplyResult, String>>;
+    fn apply_config(
+        &self,
+        new_config: ServuConfig,
+    ) -> BoxFuture<'_, Result<ConfigApplyResult, String>>;
     fn reload_from_disk(&self) -> BoxFuture<'_, Result<ConfigApplyResult, String>>;
     fn render_conf(&self, cfg: &ServuConfig) -> String;
     fn list_containers(&self) -> BoxFuture<'_, Result<Value, String>>;
-    fn generate_containers(&self, req: ContainerSyncPayload)
-        -> BoxFuture<'_, Result<Value, String>>;
+    fn generate_containers(
+        &self,
+        req: ContainerSyncPayload,
+    ) -> BoxFuture<'_, Result<Value, String>>;
     fn sync_containers(&self, req: ContainerSyncPayload) -> BoxFuture<'_, Result<Value, String>>;
     fn patch_container_override(
         &self,
@@ -440,7 +445,10 @@ pub async fn handle_nginx_plus_api_async(
     if !rel.is_empty() {
         let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
         if let Some((&ver_str, rest)) = segments.split_first()
-            && ver_str.parse::<u8>().ok().is_some_and(|v| (1..=9).contains(&v))
+            && ver_str
+                .parse::<u8>()
+                .ok()
+                .is_some_and(|v| (1..=9).contains(&v))
             && rest.first() == Some(&"servu")
         {
             if *method != Method::GET && !write_enabled {
@@ -597,7 +605,8 @@ fn parse_http_server_patch(mut patch: Value) -> Result<HttpServerConfig, String>
     if let Some(obj) = patch.as_object_mut() {
         if let Some(Value::Array(listens)) = obj.get_mut("listens") {
             for l in listens.iter_mut() {
-                let mut base = serde_json::to_value(ListenConfig::default()).map_err(|e| e.to_string())?;
+                let mut base =
+                    serde_json::to_value(ListenConfig::default()).map_err(|e| e.to_string())?;
                 json_merge_patch(&mut base, l.clone());
                 *l = base;
             }
@@ -654,10 +663,7 @@ async fn handle_servu_live_api(
         "http" => handle_servu_http_api(ctrl.as_ref(), method, &rest[1..], body).await,
         "stream" => handle_servu_stream_api(ctrl.as_ref(), method, &rest[1..], body).await,
         "containers" => handle_servu_containers_api(ctrl.as_ref(), method, &rest[1..], body).await,
-        _ => json_response(
-            StatusCode::NOT_FOUND,
-            &json!({ "error": "PathNotFound" }),
-        ),
+        _ => json_response(StatusCode::NOT_FOUND, &json!({ "error": "PathNotFound" })),
     }
 }
 
@@ -676,7 +682,10 @@ async fn handle_servu_config_api(
             );
         }
         return match ctrl.reload_from_disk().await {
-            Ok(res) => json_response(StatusCode::OK, &serde_json::to_value(res).unwrap_or(Value::Null)),
+            Ok(res) => json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or(Value::Null),
+            ),
             Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
         };
     }
@@ -688,9 +697,8 @@ async fn handle_servu_config_api(
     match *method {
         Method::GET => {
             let cfg = ctrl.current_config();
-            let want_conf = query.is_some_and(|q| {
-                q.split('&').any(|p| p.eq_ignore_ascii_case("format=conf"))
-            });
+            let want_conf =
+                query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("format=conf")));
             if want_conf {
                 text_response(
                     StatusCode::OK,
@@ -797,13 +805,13 @@ async fn handle_servu_http_api(
                 let srv = if let Ok(v) = serde_json::from_slice::<Value>(body) {
                     match parse_http_server_patch(v) {
                         Ok(s) => s,
-                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                        Err(e) => {
+                            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+                        }
                     }
                 } else {
-                    let snippet = format!(
-                        "events {{}} http {{ {} }}",
-                        String::from_utf8_lossy(body)
-                    );
+                    let snippet =
+                        format!("events {{}} http {{ {} }}", String::from_utf8_lossy(body));
                     match servu_config::compile_str(&snippet, Path::new(".")) {
                         Ok(mut parsed) if !parsed.http.servers.is_empty() => {
                             parsed.http.servers.remove(0)
@@ -858,11 +866,15 @@ async fn handle_servu_http_api(
                     };
                     let srv = match parse_http_server_patch(v) {
                         Ok(s) => s,
-                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                        Err(e) => {
+                            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+                        }
                     };
                     cfg.http.servers[idx] = srv;
                     match ctrl.apply_config(cfg).await {
-                        Ok(res) => json_response(StatusCode::OK, &json!({ "index": idx, "applied": res })),
+                        Ok(res) => {
+                            json_response(StatusCode::OK, &json!({ "index": idx, "applied": res }))
+                        }
                         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     }
                 }
@@ -873,7 +885,8 @@ async fn handle_servu_http_api(
                             &json!({ "error": "InvalidPatchJson" }),
                         );
                     };
-                    let mut base = serde_json::to_value(&cfg.http.servers[idx]).unwrap_or(Value::Null);
+                    let mut base =
+                        serde_json::to_value(&cfg.http.servers[idx]).unwrap_or(Value::Null);
                     json_merge_patch(&mut base, patch);
                     let updated: HttpServerConfig = match serde_json::from_value(base) {
                         Ok(s) => s,
@@ -886,14 +899,19 @@ async fn handle_servu_http_api(
                     };
                     cfg.http.servers[idx] = updated;
                     match ctrl.apply_config(cfg).await {
-                        Ok(res) => json_response(StatusCode::OK, &json!({ "index": idx, "applied": res })),
+                        Ok(res) => {
+                            json_response(StatusCode::OK, &json!({ "index": idx, "applied": res }))
+                        }
                         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     }
                 }
                 Method::DELETE => {
                     cfg.http.servers.remove(idx);
                     match ctrl.apply_config(cfg).await {
-                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": idx, "applied": res })),
+                        Ok(res) => json_response(
+                            StatusCode::OK,
+                            &json!({ "deleted": idx, "applied": res }),
+                        ),
                         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     }
                 }
@@ -924,7 +942,9 @@ async fn handle_servu_http_api(
                     };
                     let loc: LocationConfig = match merge_onto_default(v) {
                         Ok(l) => l,
-                        Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                        Err(e) => {
+                            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+                        }
                     };
                     cfg.http.servers[idx].locations.push(loc);
                     let loc_idx = cfg.http.servers[idx].locations.len() - 1;
@@ -943,11 +963,15 @@ async fn handle_servu_http_api(
             }
         }
         ["servers", idx_str, "locations", loc_idx_str] => {
-            let (Ok(idx), Ok(loc_idx)) = (idx_str.parse::<usize>(), loc_idx_str.parse::<usize>()) else {
+            let (Ok(idx), Ok(loc_idx)) = (idx_str.parse::<usize>(), loc_idx_str.parse::<usize>())
+            else {
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
             };
             if idx >= cfg.http.servers.len() || loc_idx >= cfg.http.servers[idx].locations.len() {
-                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "LocationNotFound" }));
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "LocationNotFound" }),
+                );
             }
             match *method {
                 Method::PATCH => {
@@ -978,7 +1002,10 @@ async fn handle_servu_http_api(
                 Method::DELETE => {
                     cfg.http.servers[idx].locations.remove(loc_idx);
                     match ctrl.apply_config(cfg).await {
-                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": loc_idx, "applied": res })),
+                        Ok(res) => json_response(
+                            StatusCode::OK,
+                            &json!({ "deleted": loc_idx, "applied": res }),
+                        ),
                         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     }
                 }
@@ -1014,7 +1041,9 @@ async fn handle_servu_http_api(
                 }
                 let up: UpstreamConfig = match merge_onto_default(v) {
                     Ok(u) => u,
-                    Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    Err(e) => {
+                        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+                    }
                 };
                 if up.name.trim().is_empty() {
                     return json_response(
@@ -1046,10 +1075,9 @@ async fn handle_servu_http_api(
                     );
                 }
                 match ctrl.apply_config(cfg).await {
-                    Ok(res) => json_response(
-                        StatusCode::OK,
-                        &json!({ "deleted": name, "applied": res }),
-                    ),
+                    Ok(res) => {
+                        json_response(StatusCode::OK, &json!({ "deleted": name, "applied": res }))
+                    }
                     Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                 }
             }
@@ -1084,7 +1112,9 @@ async fn handle_servu_stream_api(
                 };
                 let srv = match parse_stream_server_patch(v) {
                     Ok(s) => s,
-                    Err(e) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                    Err(e) => {
+                        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+                    }
                 };
                 cfg.stream.servers.push(srv);
                 let idx = cfg.stream.servers.len() - 1;
@@ -1106,13 +1136,19 @@ async fn handle_servu_stream_api(
                 return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "InvalidIndex" }));
             };
             if idx >= cfg.stream.servers.len() {
-                return json_response(StatusCode::NOT_FOUND, &json!({ "error": "StreamServerNotFound" }));
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "StreamServerNotFound" }),
+                );
             }
             match *method {
                 Method::DELETE => {
                     cfg.stream.servers.remove(idx);
                     match ctrl.apply_config(cfg).await {
-                        Ok(res) => json_response(StatusCode::OK, &json!({ "deleted": idx, "applied": res })),
+                        Ok(res) => json_response(
+                            StatusCode::OK,
+                            &json!({ "deleted": idx, "applied": res }),
+                        ),
                         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     }
                 }

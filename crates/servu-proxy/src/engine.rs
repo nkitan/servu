@@ -137,7 +137,10 @@ impl ProxyRuntimeState {
         })
     }
 
-    pub fn with_controller(mut self_arc: Arc<Self>, ctrl: Arc<dyn RuntimeConfigController>) -> Arc<Self> {
+    pub fn with_controller(
+        mut self_arc: Arc<Self>,
+        ctrl: Arc<dyn RuntimeConfigController>,
+    ) -> Arc<Self> {
         if let Some(inner) = Arc::get_mut(&mut self_arc) {
             inner.controller = Some(ctrl);
         }
