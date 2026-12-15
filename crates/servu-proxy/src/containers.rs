@@ -545,15 +545,19 @@ pub fn generate_from_containers(
                 .or(explicit_port);
             if let Some(stream_target) = resolve_container_addr(c, preferred_net, stream_port) {
                 let up_name = format!("docker_stream_{}", sanitize_ident(&name));
-                let mut up = UpstreamConfig::default();
-                up.name = up_name.clone();
-                up.servers.push(UpstreamServerConfig::new(stream_target));
+                let up = UpstreamConfig {
+                    name: up_name.clone(),
+                    servers: vec![UpstreamServerConfig::new(stream_target)],
+                    ..Default::default()
+                };
                 stream_upstreams.insert(up_name.clone(), up);
 
-                let mut ss = StreamServerConfig::default();
-                ss.listens.push(listen_cfg);
-                ss.proxy_pass = up_name.clone();
-                ss.status_zone = Some(format!("docker_stream_{}", sanitize_ident(&name)));
+                let mut ss = StreamServerConfig {
+                    listens: vec![listen_cfg],
+                    proxy_pass: up_name.clone(),
+                    status_zone: Some(format!("docker_stream_{}", sanitize_ident(&name))),
+                    ..Default::default()
+                };
                 if let Some(pp) = c.labels.get("servu.stream.proxy_protocol") {
                     ss.proxy_protocol_outbound = match pp.to_ascii_lowercase().as_str() {
                         "v1" | "on" => OutboundProxyProtocol::V1,
@@ -669,10 +673,12 @@ pub fn generate_from_containers(
             });
 
         let up_entry = http_upstreams.entry(upstream_name.clone()).or_insert_with(|| {
-            let mut u = UpstreamConfig::default();
-            u.name = upstream_name.clone();
-            u.zone_name = Some(upstream_name.clone());
-            u.zone_size_bytes = 1024 * 1024;
+            let mut u = UpstreamConfig {
+                name: upstream_name.clone(),
+                zone_name: Some(upstream_name.clone()),
+                zone_size_bytes: 1024 * 1024,
+                ..Default::default()
+            };
             if let Some(lb) = c.labels.get("servu.lb_method") {
                 u.method = match lb.to_ascii_lowercase().as_str() {
                     "least_conn" => LoadBalanceMethod::LeastConn,
@@ -791,10 +797,12 @@ pub fn generate_from_containers(
             .iter()
             .any(|l| l.modifier == modifier && l.pattern == pattern)
         {
-            let mut loc = LocationConfig::default();
-            loc.modifier = modifier;
-            loc.pattern = pattern.clone();
-            loc.status_zone = Some(format!("docker_{}", sanitize_ident(&name)));
+            let mut loc = LocationConfig {
+                modifier,
+                pattern: pattern.clone(),
+                status_zone: Some(format!("docker_{}", sanitize_ident(&name))),
+                ..Default::default()
+            };
 
             if scheme == "grpc" || scheme == "grpcs" {
                 loc.grpc_pass = Some(format!("{scheme}://{upstream_name}"));
