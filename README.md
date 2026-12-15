@@ -69,3 +69,7 @@ With `docker compose up` (bound to `127.0.0.1` for local safety), try:
 - [Configuration reference](docs/CONFIGURATION.md)
 - [Compatibility and known gaps](docs/COMPATIBILITY.md)
 - [Performance notes](docs/PERFORMANCE.md)
+
+## License
+
+BSD 2-Clause — see [LICENSE](LICENSE).
