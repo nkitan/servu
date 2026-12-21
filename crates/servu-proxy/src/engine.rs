@@ -405,7 +405,8 @@ pub async fn process_http_request(
         && let Some(err_target) = vhost.config.error_pages.get(&status_u16)
     {
         if err_target.starts_with("http://") || err_target.starts_with("https://") {
-            response = redirect_response(StatusCode::FOUND, err_target);
+            let expanded = ctx.interpolate(err_target);
+            response = redirect_response(StatusCode::FOUND, &expanded);
         } else if let Some(named_loc) = vhost
             .match_named_location(err_target)
             .or_else(|| vhost.match_location(err_target, true))
@@ -2719,18 +2720,72 @@ fn collapse_slashes(path: &str) -> String {
     out
 }
 
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn build_error_page(status: StatusCode, tokens: &ServerTokens) -> Response<ServuBody> {
-    let footer = match tokens {
+    let footer = escape_html(&match tokens {
         ServerTokens::On | ServerTokens::Build => format!("servu/{}", env!("CARGO_PKG_VERSION")),
         ServerTokens::Off => "servu".into(),
         ServerTokens::Custom(s) => s.clone(),
+    });
+    let code = status.as_u16();
+    let title = status.canonical_reason().unwrap_or("Error");
+    let detail = match status {
+        StatusCode::UNAUTHORIZED => "Authentication is required.",
+        StatusCode::NOT_FOUND => "The requested resource does not exist.",
+        _ => "The request could not be completed.",
     };
     let html = format!(
-        "<html>\n<head><title>{status}</title></head>\n<body>\n<center><h1>{status}</h1></center>\n<hr><center>{footer}</center>\n</body>\n</html>\n"
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>{code} {title}</title><style>:root{{color-scheme:dark light}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#0b0f14;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}}main{{max-width:340px;width:100%;padding:24px;border:1px solid #243040;border-radius:12px;background:#121821}}b{{font:600 13px ui-monospace,monospace;color:#60a5fa}}h1{{margin:6px 0;font-size:20px;font-weight:600}}p{{margin:0 0 16px;color:#8b98a8}}footer{{font-size:11px;color:#6b7785;border-top:1px solid #243040;padding-top:10px}}@media(prefers-color-scheme:light){{body{{background:#f6f8fa;color:#111827}}main{{background:#fff;border-color:#d8dee6}}b{{color:#2563eb}}p,footer{{color:#5b6472}}footer{{border-color:#d8dee6}}}}</style><main><b>{code}</b><h1>{title}</h1><p>{detail}</p><footer>{footer}</footer></main></html>"
     );
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(full_body(html))
-        .expect("error page")
+    let mut res = Response::new(full_body(html));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res
+}
+
+#[cfg(test)]
+mod error_page_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn error_pages_are_under_1kb_and_escaped() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND] {
+            let resp = build_error_page(status, &ServerTokens::Off);
+            assert_eq!(resp.status(), status);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                bytes.len() < 1024,
+                "{status} page was {} bytes (must be < 1024)",
+                bytes.len()
+            );
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(&status.as_u16().to_string()));
+        }
+        let xss = build_error_page(
+            StatusCode::NOT_FOUND,
+            &ServerTokens::Custom("<script>x</script>".into()),
+        );
+        let html = std::str::from_utf8(&xss.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+            .to_owned();
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
 }

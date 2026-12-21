@@ -263,7 +263,7 @@ impl UpstreamCluster {
                 (self.queue_max as u64).min(self.circuit_breaker.max_pending_requests);
             let reserved = self
                 .cb_pending_reqs
-                .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                     if cur < max_pending {
                         Some(cur + 1)
                     } else {
@@ -323,7 +323,7 @@ impl UpstreamCluster {
         let max_retries = self.circuit_breaker.max_retries;
         let ok = self
             .cb_active_retries
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 if cur < max_retries {
                     Some(cur + 1)
                 } else {
@@ -346,7 +346,7 @@ impl UpstreamCluster {
         let max_reqs = self.circuit_breaker.max_requests;
         let ok_conn = self
             .cb_in_flight_conns
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
                 if c < max_conns { Some(c + 1) } else { None }
             })
             .is_ok();
@@ -356,7 +356,7 @@ impl UpstreamCluster {
         }
         let ok_req = self
             .cb_in_flight_reqs
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |r| {
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |r| {
                 if r < max_reqs { Some(r + 1) } else { None }
             })
             .is_ok();
@@ -380,7 +380,7 @@ impl UpstreamCluster {
             return true;
         }
         peer.active_conns
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 if cur < max_c { Some(cur + 1) } else { None }
             })
             .is_ok()
