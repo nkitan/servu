@@ -443,7 +443,7 @@ fn build_cached_file_response(
         && let Some(inm) = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-        && (inm.trim() == "*" || inm.contains(&cached.etag))
+        && etag_matches(inm, &cached.etag)
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -524,7 +524,7 @@ fn build_file_response(
         && let Some(inm) = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-        && (inm.trim() == "*" || inm.contains(&etag_val))
+        && etag_matches(inm, &etag_val)
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -781,6 +781,13 @@ fn sanitize_join(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(base.join(normalized))
 }
 
+fn etag_matches(header_value: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    header_value.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == target
+    })
+}
+
 fn simple_status(code: StatusCode) -> Response<ServuBody> {
     let text = format!(
         "<html><head><title>{}</title></head><body><center><h1>{}</h1></center><hr><center>servu/{}</center></body></html>\n",
@@ -793,4 +800,47 @@ fn simple_status(code: StatusCode) -> Response<ServuBody> {
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .body(full_body(text))
         .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etag_matching_handles_lists_and_weak_tags() {
+        assert!(etag_matches("\"abc\", W/\"def\"", "\"def\""));
+        assert!(etag_matches("W/\"abc\"", "\"abc\""));
+        assert!(etag_matches("*", "\"abc\""));
+        assert!(!etag_matches("\"abcd\"", "\"abc\""));
+        assert!(!etag_matches("", "\"abc\""));
+    }
+
+    #[test]
+    fn byte_range_parser_handles_suffix_open_and_invalid_forms() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=-999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=50-200", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=50-10", 100), None);
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("items=0-1", 100), None);
+        assert_eq!(parse_byte_range("bytes=abc-def", 100), None);
+    }
+
+    #[test]
+    fn sanitize_join_confines_traversal_and_strips_absolute_prefix() {
+        let base = Path::new("/srv/site");
+        assert_eq!(
+            sanitize_join(base, "assets/../index.html"),
+            Some(base.join("index.html"))
+        );
+        assert_eq!(sanitize_join(base, "../etc/passwd"), None);
+        assert_eq!(sanitize_join(base, "a/../../etc/passwd"), None);
+        assert_eq!(
+            sanitize_join(base, "/assets/app.js"),
+            Some(base.join("assets/app.js"))
+        );
+    }
 }

@@ -1948,8 +1948,8 @@ async fn send_streaming_backend_request(
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(stripped)
         });
-        let server_name = ServerName::try_from(sni_host.to_owned())
-            .unwrap_or_else(|_| ServerName::try_from("localhost".to_owned()).expect("localhost"));
+        let server_name =
+            ServerName::try_from(sni_host.to_owned()).map_err(|_| StatusCode::BAD_GATEWAY)?;
         let tls_cfg = if loc.proxy_ssl_verify {
             Arc::clone(&state.tls_client_verify)
         } else {
@@ -2467,7 +2467,7 @@ fn render_return_action(
         .status(status)
         .header(header::CONTENT_TYPE, ct)
         .body(full_body(text))
-        .expect("return response")
+        .unwrap_or_else(|_| build_error_page(StatusCode::INTERNAL_SERVER_ERROR, &ServerTokens::Off))
 }
 
 fn redirect_response(status: StatusCode, location_url: &str) -> Response<ServuBody> {

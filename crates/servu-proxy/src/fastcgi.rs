@@ -267,10 +267,7 @@ fn parse_cgi_response(raw: Vec<u8>) -> std::result::Result<Response<Bytes>, Stat
     };
 
     let Some((hdr_end, sep_len)) = split else {
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .body(Bytes::from(raw))
-            .expect("cgi raw"));
+        return Ok(Response::new(Bytes::from(raw)));
     };
 
     let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
@@ -307,4 +304,38 @@ fn parse_cgi_response(raw: Vec<u8>) -> std::result::Result<Response<Bytes>, Stat
         .status(status)
         .body(body_bytes)
         .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cgi_status_and_headers() {
+        let raw = b"Status: 201 Created\r\nContent-Type: text/plain\r\nX-Test: ok\r\n\r\nhello";
+        let resp = parse_cgi_response(raw.to_vec()).expect("cgi response");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain"
+        );
+        assert_eq!(resp.headers().get("x-test").unwrap(), "ok");
+        assert_eq!(resp.body().as_ref(), b"hello");
+    }
+
+    #[test]
+    fn raw_body_without_cgi_headers_defaults_to_ok() {
+        let resp = parse_cgi_response(b"plain-body".to_vec()).expect("cgi response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.body().as_ref(), b"plain-body");
+    }
+
+    #[test]
+    fn invalid_header_values_are_ignored_not_injected() {
+        let raw = b"Content-Type: text/plain\r\nX-Bad: a\rb\r\n\r\nbody";
+        let resp = parse_cgi_response(raw.to_vec()).expect("cgi response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("x-bad").is_none());
+        assert_eq!(resp.body().as_ref(), b"body");
+    }
 }
