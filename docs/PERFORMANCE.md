@@ -1,3 +1,13 @@
+---
+title: Servu Performance Notes
+description: Optimization ledger covering caching, allocation, lock-free paths, and runtime tuning.
+status: accepted
+owner: servu
+updated: 2026-12-23
+tags: [performance, caching, rust]
+source_of_truth_for: [performance design and benchmarks]
+---
+
 # Performance and Optimization Ledger
 
 ## Release build profile

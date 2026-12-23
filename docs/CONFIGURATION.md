@@ -1,3 +1,13 @@
+---
+title: Servu Configuration Reference
+description: NGINX-compatible configuration directives across main, events, http, upstream, server, location, and stream contexts.
+status: accepted
+owner: servu
+updated: 2026-12-23
+tags: [configuration, nginx, directives]
+source_of_truth_for: [directive syntax and supported contexts]
+---
+
 # Configuration reference
 
 Syntax is NGINX syntax: `directive args;` and `name args { ... }`, `#` comments,

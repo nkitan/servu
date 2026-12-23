@@ -1,14 +1,24 @@
+---
+title: Servu Compatibility and Status
+description: Verified NGINX/Angie/HAProxy/Envoy features, test coverage, and remaining scope boundaries.
+status: accepted
+owner: servu
+updated: 2026-12-23
+tags: [compatibility, nginx, testing, roadmap]
+source_of_truth_for: [feature compatibility and known gaps]
+---
+
 # Compatibility and Status
 
-## Verified end to end (35 automated tests passing)
+## Verified end to end (47 automated tests passing)
 
 - **Unit tests (`servu-core`, `servu-config`, `servu-cache`, `servu-security`, `servu-proxy`, `servu-stream`, `servu-upstream`):**
-  - `servu-core`: OS-seeded trace IDs & strict W3C `traceparent` validation, IPv6 `$host`/`$http_host` & multi-header `$cookie_*`, strict PROXY protocol v1/v2 validation, finite duration/rate parsing, and IPv4-mapped IPv6 CIDR matching
+  - `servu-core`: OS-seeded trace IDs & strict W3C `traceparent` validation, IPv6 `$host`/`$http_host` & multi-header `$cookie_*`, strict PROXY protocol v1/v2 validation, finite duration/rate parsing, and IPv4-mapped IPv6 CIDR matching in both directions
   - `servu-config`: config parsing with `include` globs & regex quantifiers, recursive `strict_directives`, nesting depth cap, percentage/status/regex validation
   - `servu-cache`: RFC 9111 `Cache-Control` (`no-store`/`private`/`no-cache`, `s-maxage` precedence), binary disk persistence with atomic renames, `max_size_bytes` eviction, and disk-aware wildcard `PURGE`
   - `servu-security`: GCRA rate limiting with bounded memory cap, `limit_conn` race-free eviction, JWT HS256/384/512 (including float `exp`/`nbf` and empty-secret rejection), Basic Auth strict scheme verification, and percent-decoding Edge WAF signatures
-  - `servu-proxy`: `rewrite` capture-group injection prevention, IPv6 vhost routing
-  - `servu-stream`: bounded TLS ClientHello SNI parsing
+  - `servu-proxy`: `rewrite` capture-group injection prevention, IPv6 vhost routing, weak/list `If-None-Match` matching, byte-range parsing, static path confinement, and FastCGI CGI response parsing
+  - `servu-stream`: bounded TLS ClientHello SNI parsing (including ClientHello split across a PROXY protocol header boundary)
   - `servu-upstream`: Smooth WRR, backup failover, Ketama consistent hashing, and Envoy outlier ejection
 - **Live binary integration tests (`crates/servu/tests/e2e.rs` & `e2e_extended.rs`):**
   - Static files, path-traversal protection, 404s, RFC 9110 `416` byte ranges, and 4 MiB constant-memory streaming downloads

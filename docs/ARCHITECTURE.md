@@ -1,3 +1,13 @@
+---
+title: Servu Architecture
+description: Workspace crates, request pipeline, configuration compiler, and runtime subsystems for the Servu proxy.
+status: accepted
+owner: servu
+updated: 2026-12-23
+tags: [architecture, rust, proxy, configuration]
+source_of_truth_for: [servu architecture and crate boundaries]
+---
+
 # Architecture
 
 | Crate | Responsibility |
