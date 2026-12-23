@@ -76,6 +76,15 @@ pub fn parse_sni(buf: &[u8]) -> Option<String> {
     None
 }
 
+/// Combine bytes already consumed after a PROXY v1/v2 header with bytes peeked from the
+/// socket, so a ClientHello split across that boundary is still parsed as one record.
+fn combine_prefix(prefix: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(prefix.len() + tail.len());
+    combined.extend_from_slice(prefix);
+    combined.extend_from_slice(tail);
+    combined
+}
+
 /// Manages active L4 stream listeners so `SIGHUP` can cleanly replace stream servers & upstreams.
 #[derive(Debug, Default)]
 pub struct StreamListenerManager {
@@ -359,13 +368,14 @@ async fn handle_tcp(
                 match tokio::time::timeout_at(deadline, client.peek(&mut buf)).await {
                     Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                     Ok(Ok(n)) => {
-                        if let Some(parsed_sni) = parse_sni(&buf[..n]) {
+                        let combined = combine_prefix(&initial_bytes, &buf[..n]);
+                        if let Some(parsed_sni) = parse_sni(&combined) {
                             sni = Some(parsed_sni);
                             break;
                         }
-                        if n >= 5 && buf[0] == 22 {
-                            let need = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
-                            if n >= need || need > buf.len() {
+                        if combined.len() >= 5 && combined[0] == 22 {
+                            let need = 5 + u16::from_be_bytes([combined[3], combined[4]]) as usize;
+                            if combined.len() >= need || need > 16_384 + initial_bytes.len() {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -604,23 +614,16 @@ async fn run_udp(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sni;
+    use super::{combine_prefix, parse_sni};
 
-    #[test]
-    fn rejects_non_tls() {
-        assert_eq!(parse_sni(b"GET / HTTP/1.1\r\n"), None);
-    }
-
-    #[test]
-    fn parses_minimal_client_hello() {
-        let host = b"example.com";
+    fn client_hello(host: &str) -> Vec<u8> {
         let mut sni_ext = vec![0, 0];
         let list_len = (host.len() + 3) as u16;
         sni_ext.extend((list_len + 2).to_be_bytes());
         sni_ext.extend(list_len.to_be_bytes());
         sni_ext.push(0);
         sni_ext.extend((host.len() as u16).to_be_bytes());
-        sni_ext.extend(host);
+        sni_ext.extend(host.as_bytes());
         let mut body = vec![3, 3];
         body.extend([0; 32]);
         body.push(0); // session id
@@ -634,6 +637,30 @@ mod tests {
         let mut rec = vec![22, 3, 1];
         rec.extend((hs.len() as u16).to_be_bytes());
         rec.extend(&hs);
-        assert_eq!(parse_sni(&rec).as_deref(), Some("example.com"));
+        rec
+    }
+
+    #[test]
+    fn rejects_non_tls() {
+        assert_eq!(parse_sni(b"GET / HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn parses_minimal_client_hello() {
+        assert_eq!(
+            parse_sni(&client_hello("example.com")).as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn parses_client_hello_split_after_proxy_protocol_boundary() {
+        let hello = client_hello("split.example.com");
+        let (prefix, tail) = hello.split_at(11);
+        let combined = combine_prefix(prefix, tail);
+        assert_eq!(parse_sni(&combined).as_deref(), Some("split.example.com"));
+        // Neither half alone is a complete ClientHello.
+        assert_eq!(parse_sni(prefix), None);
+        assert_eq!(parse_sni(tail), None);
     }
 }
