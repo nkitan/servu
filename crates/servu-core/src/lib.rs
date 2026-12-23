@@ -29,6 +29,9 @@ mod tests {
         assert!(tp.starts_with("00-"));
         assert_eq!(tp.len(), 55);
 
+        let (req_quoted, _) = generate_trace_ids(Some("bad\"id"), None);
+        assert_ne!(req_quoted, "bad\"id");
+
         let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let (req2, tp2) = generate_trace_ids(Some("req-123_ok"), Some(valid_tp));
         assert_eq!(req2, "req-123_ok");
@@ -127,5 +130,9 @@ mod tests {
         let net_v4 = AccessTarget::parse("10.0.0.0/8").expect("v4 net");
         assert!(net_v6.matches(v6_mapped));
         assert!(net_v4.matches(v6_mapped));
+        let plain_v4 = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+        assert!(net_v6.matches(plain_v4));
+        assert!(net_v4.matches(plain_v4));
+        assert!(!net_v6.matches(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 2))));
     }
 }

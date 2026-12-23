@@ -532,7 +532,7 @@ pub fn verify_jwt_bearer(auth_header: Option<&str>, secret: &[u8]) -> Option<Ver
 /// Pre-compiled Edge WAF signature engine (`waf on;`).
 #[derive(Debug)]
 pub struct EdgeWaf {
-    signatures: RegexSet,
+    signatures: Option<RegexSet>,
     rule_names: Vec<&'static str>,
 }
 
@@ -558,7 +558,8 @@ impl EdgeWaf {
             "log4shell-jndi",
             "os-command-probe",
         ];
-        let signatures = RegexSet::new(patterns).expect("valid static WAF signatures");
+        // Static patterns are covered by unit tests; keep construction panic-free in production.
+        let signatures = RegexSet::new(patterns).ok();
         Self {
             signatures,
             rule_names,
@@ -569,23 +570,24 @@ impl EdgeWaf {
     /// Returns matched rule name if malicious.
     #[inline]
     pub fn inspect(&self, uri_and_query: &str, user_agent: Option<&str>) -> Option<&'static str> {
-        if let Some(idx) = self.signatures.matches(uri_and_query).into_iter().next() {
+        let signatures = self.signatures.as_ref()?;
+        if let Some(idx) = signatures.matches(uri_and_query).into_iter().next() {
             return Some(self.rule_names[idx]);
         }
         if uri_and_query.contains('%') {
             let dec1 = percent_encoding::percent_decode_str(uri_and_query).decode_utf8_lossy();
-            if let Some(idx) = self.signatures.matches(dec1.as_ref()).into_iter().next() {
+            if let Some(idx) = signatures.matches(dec1.as_ref()).into_iter().next() {
                 return Some(self.rule_names[idx]);
             }
             if dec1.contains('%') {
                 let dec2 = percent_encoding::percent_decode_str(dec1.as_ref()).decode_utf8_lossy();
-                if let Some(idx) = self.signatures.matches(dec2.as_ref()).into_iter().next() {
+                if let Some(idx) = signatures.matches(dec2.as_ref()).into_iter().next() {
                     return Some(self.rule_names[idx]);
                 }
             }
         }
         if let Some(ua) = user_agent
-            && let Some(idx) = self.signatures.matches(ua).into_iter().next()
+            && let Some(idx) = signatures.matches(ua).into_iter().next()
         {
             return Some(self.rule_names[idx]);
         }

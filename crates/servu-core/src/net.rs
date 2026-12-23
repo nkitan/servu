@@ -50,7 +50,16 @@ impl AccessTarget {
             Self::All => true,
             Self::Unix => false,
             Self::Ip(expected) => normalize_ip(addr) == normalize_ip(*expected),
-            Self::Net(net) => net.contains(&addr) || net.contains(&normalize_ip(addr)),
+            Self::Net(net) => {
+                if net.contains(&addr) || net.contains(&normalize_ip(addr)) {
+                    return true;
+                }
+                // Match IPv4 clients against IPv4-mapped IPv6 networks (e.g. ::ffff:10.0.0.0/104).
+                matches!(
+                    normalize_ip(addr),
+                    IpAddr::V4(v4) if net.contains(&IpAddr::V6(v4.to_ipv6_mapped()))
+                )
+            }
         }
     }
 }
